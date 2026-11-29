@@ -322,6 +322,7 @@ async def test_a_pick_rerenders_that_image_on_the_same_noise(tmp_path):
         b.callback_data.split(":", 1)[1]
         for row in done.kwargs["reply_markup"].inline_keyboard
         for b in row
+        if b.callback_data.startswith("again:") and not b.callback_data.startswith("again:stream:")
     ]
     snapshot = storage.get_generation_snapshot(snapshot_id)
     again = _deserialize_generation_params(snapshot["params"])

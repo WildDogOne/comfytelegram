@@ -568,6 +568,12 @@ SWITCH_MODEL_PICK_CALLBACK_PREFIX = "swm:"
 LORA_SWITCH_CALLBACK_KIND = "switch_loras"
 LORA_SWITCH_TOGGLE_CALLBACK_PREFIX = "swl:"
 AGAIN_CALLBACK_PREFIX = "again:"
+#: "▶️ Stream" on the same "Done" message as "🔁 Generate Again" — same
+#: `snapshot_id` scoping, but instead of one more batch it starts a `/stream`
+#: run from the snapshot's frozen params (`stream_from_snapshot_callback`).
+#: Registered *before* `AGAIN_CALLBACK_PREFIX` in `main.py` so this longer
+#: prefix wins the callback.
+AGAIN_STREAM_CALLBACK_PREFIX = "again:stream:"
 GENERATE_FROM_PROMPT_CALLBACK_PREFIX = "genp:"
 STREAM_CANCEL_CALLBACK_DATA = "stream:cancel"
 RP_CANCEL_CALLBACK_DATA = "rp:cancel"
@@ -920,7 +926,9 @@ def _again_keyboard(snapshot_id: str) -> InlineKeyboardMarkup:
     of retyping it or hunting down a specific image's own Regenerate button.
     Scoped to `snapshot_id` (see storage.py's `generation_snapshot`) so this
     specific message always repeats the generation it was created from, even
-    if a newer one has since happened in the same chat."""
+    if a newer one has since happened in the same chat. "▶️ Stream" starts a
+    `/stream` run from that same snapshot — same frozen settings, but single
+    images arriving one by one until /stop instead of one more batch."""
     return InlineKeyboardMarkup(
         [
             [
@@ -928,7 +936,11 @@ def _again_keyboard(snapshot_id: str) -> InlineKeyboardMarkup:
                     "🔁 Generate Again",
                     callback_data=f"{AGAIN_CALLBACK_PREFIX}{snapshot_id}",
                     style=KeyboardButtonStyle.SUCCESS,
-                )
+                ),
+                InlineKeyboardButton(
+                    "▶️ Stream",
+                    callback_data=f"{AGAIN_STREAM_CALLBACK_PREFIX}{snapshot_id}",
+                ),
             ]
         ]
     )
@@ -5846,6 +5858,84 @@ async def again_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await _deliver_generation_result(status_message, query.message, chat_id, storage, images)
 
 
+async def stream_from_snapshot_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Backs the "▶️ Stream" button on a generation's "Done" message — starts
+    a `/stream` run from *this specific message's* snapshot, the same
+    snapshot scoping as `again_callback`: the stream repeats that generation
+    with its frozen settings (prompt, checkpoint, size, pose, LoRAs all as
+    they were then, not the chat's current overrides), one image at a time
+    with a fresh seed each, until /stop or `STREAM_HARD_LIMIT`. `batch_size`
+    is forced to 1 per iteration regardless of the snapshot's own batch."""
+    query = update.callback_query
+    settings: Settings = context.bot_data["settings"]
+    user_id = update.effective_user.id if update.effective_user else None
+    if await reject_if_unauthorized_callback(query, user_id, settings):
+        return
+
+    # `again:stream:<id>` — strip the prefix rather than `split(":", 1)`
+    # like `again_callback`, since this data has three parts and shares
+    # `again:`'s handler pattern.
+    snapshot_id = query.data.removeprefix(AGAIN_STREAM_CALLBACK_PREFIX)
+    storage: Storage = context.bot_data["storage"]
+    snapshot = storage.get_generation_snapshot(snapshot_id)
+    if snapshot is None:
+        await query.answer("That result has expired — generate a new image.", show_alert=True)
+        return
+
+    await query.answer()
+    # The stream is keyed and delivered to the chat the *tap happened in*,
+    # not `snapshot["chat_id"]`: a forwarded "Done" message tapped elsewhere
+    # would otherwise run its images into that other chat while registering
+    # under the original one, so `/stop` there would answer "no stream is
+    # running" (see `stop_command`) and a second stream could start in
+    # parallel. Only the params come from the snapshot.
+    chat_id = update.effective_chat.id
+    full_params = _deserialize_generation_params(snapshot["params"])
+    await _start_snapshot_stream(context, chat_id, query.message, full_params)
+
+
+async def _start_snapshot_stream(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    message: Message,
+    full_params: GenerationParams,
+) -> None:
+    """Reserve `active_streams[chat_id]` and launch a snapshot-parameter
+    stream — the `again:stream:` counterpart of `_start_stream`, with the
+    same synchronous reservation so a second tap can't start a parallel
+    stream. Each iteration is `repeat()` on the snapshot's params with a
+    forced-fresh seed (`seed=None`, which serialization never carried
+    anyway) and `batch_size=1`."""
+    active_streams: dict[int, asyncio.Task] = context.bot_data.setdefault("active_streams", {})
+    if chat_id in active_streams and not active_streams[chat_id].done():
+        await message.reply_text("A stream is already running in this chat — /stop it first.")
+        return
+
+    client: ComfyClient = context.bot_data["comfy_client"]
+    storage: Storage = context.bot_data["storage"]
+    single_params = replace(full_params, batch_size=1)
+    # Read once, at tap time, rather than per iteration: like the snapshot's
+    # params, the whole run should reflect the settings as they were when the
+    # button was pressed, so flipping the setting mid-stream doesn't silently
+    # change the images still to come.
+    auto_region_loras = storage.get_region_lora_auto(chat_id)
+
+    def next_images(status: Status, label: str) -> Awaitable[list[GeneratedImage]]:
+        return repeat(
+            client,
+            single_params,
+            seed=None,
+            on_progress=_make_progress_callback(status, label=label),
+            auto_region_loras=auto_region_loras,
+            on_stage=_make_stage_callback(status),
+            profiles=context.bot_data["profiles"],
+        )
+
+    active_streams[chat_id] = asyncio.create_task(
+        _stream_images(context, chat_id, message, next_images, pose_png=full_params.pose_png)
+    )
+
+
 async def generate_from_prompt_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Backs the "🎨 Generate" button attached to one of "🏷️ Analyze Image"'s two
     standalone prompt messages — generates from *that specific* derived
@@ -8096,24 +8186,31 @@ async def _run_stream(
     """The full body of a "/stream" run, as a single background task so
     `stream_command` can reserve `active_streams[chat_id]` synchronously
     (see the comment there). Resolves checkpoint/profile/active-character
-    exactly like `generate_message`, then generates one image at a time
-    (forcing `batch_size=1` via `overrides`) and sends each as soon as it's
-    ready, up to `STREAM_HARD_LIMIT` times or until `stop_command` cancels
-    this task — which raises `asyncio.CancelledError` at whatever await
-    this loop is currently sitting on (typically inside `generate()`'s
-    `client.watch` progress loop)."""
+    exactly like `generate_message`, then hands the actual loop to
+    `_stream_images` — one image at a time (forcing `batch_size=1` via
+    `overrides`), each sent as soon as it's ready."""
     storage: Storage = context.bot_data["storage"]
     client: ComfyClient = context.bot_data["comfy_client"]
     profiles: list[ModelProfile] = context.bot_data["profiles"]
 
-    status_message: Message | None = None
-    progress_status: Status | None = None
-    count = 0
+    def release_slot() -> None:
+        """Give back the `active_streams` slot `stream_command` reserved when
+        bailing out *before* `_stream_images` starts — its own `finally`
+        covers the slot from then on, but nothing else does for a pre-loop
+        bail-out."""
+        context.bot_data.get("active_streams", {}).pop(chat_id, None)
+
+    # The whole pre-loop section used to sit inside `_stream_images`'s own
+    # try/except, so a failure here (ComfyUI unreachable while listing
+    # checkpoints, a pose-relay hiccup in `_pose_for_generation`, a failed
+    # reply) has to keep the same reporting: log it, free the slot, and let
+    # the task end quietly rather than as an unretrieved asyncio exception.
     try:
         checkpoint = await _resolve_checkpoint_or_default(
             message, chat_id, storage, client, context
         )
         if checkpoint is None:
+            release_slot()
             return
 
         user_id = message.from_user.id if message.from_user else None
@@ -8130,9 +8227,62 @@ async def _run_stream(
             )
         except UnknownReferenceError as exc:
             await message.reply_text(f"⚠️ {exc}")
+            release_slot()
             return
 
         pose_png = await _pose_for_generation(message, storage, chat_id, profile, size)
+    except ComfyUIError as exc:
+        await message.reply_text(f"⚠️ Stream failed: {exc}")
+        release_slot()
+        return
+    except Exception:
+        logger.exception("Unexpected error before stream start")
+        await message.reply_text("⚠️ Stream failed — unexpected error starting it.")
+        release_slot()
+        return
+
+    def next_images(status: Status, label: str) -> Awaitable[list[GeneratedImage]]:
+        """`label` is the loop's "Streaming n/100" (plus pose suffix), passed
+        in by `_stream_images` so the throttled step edits match it."""
+        return generate(
+            client,
+            checkpoint,
+            effective_prompt,
+            profile,
+            extra_negative_prompt=extra_negative,
+            raw_positive_prompt=raw_positive,
+            raw_negative_prompt=raw_negative,
+            overrides={**size, "batch_size": 1},
+            on_progress=_make_progress_callback(status, label=label),
+            pose_png=pose_png,
+            pose_strength=storage.get_pose_strength(chat_id),
+        )
+
+    await _stream_images(context, chat_id, message, next_images, pose_png=pose_png)
+
+
+async def _stream_images(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    message: Message,
+    next_images: Callable[[Status, str], Awaitable[list[GeneratedImage]]],
+    pose_png: bytes | None = None,
+) -> None:
+    """The shared loop of every stream, however its params were resolved:
+    generate one image at a time via `next_images` (given the progress
+    `Status` to report into and this iteration's label, so its own step
+    edits read the same) and send each as soon as it's ready, up to
+    `STREAM_HARD_LIMIT` times or until `stop_command` cancels this task —
+    which raises `asyncio.CancelledError` at whatever await this loop is
+    currently sitting on (typically inside `generate()`'s `client.watch`
+    progress loop). Installs `_STREAMING_KEYBOARD` while running and hands
+    the terminal report to `_finish_stream`. `pose_png` (the chat's current
+    `/pose`, or the snapshot's baked-in one) only labels the progress line.
+    Assumes `active_streams[chat_id]` is already reserved for this task."""
+    status_message: Message | None = None
+    progress_status: Status | None = None
+    count = 0
+    try:
         status_message = await message.reply_text(
             f"🔁 Streaming started (up to {STREAM_HARD_LIMIT} images) — "
             "tap /stop below (or send it) to end early.",
@@ -8149,20 +8299,8 @@ async def _run_stream(
             count = i + 1
             label = _pose_label(f"Streaming {count}/{STREAM_HARD_LIMIT}", pose_png)
             await progress_status.update(f"{label}…")
-            images = await generate(
-                client,
-                checkpoint,
-                effective_prompt,
-                profile,
-                extra_negative_prompt=extra_negative,
-                raw_positive_prompt=raw_positive,
-                raw_negative_prompt=raw_negative,
-                overrides={**size, "batch_size": 1},
-                on_progress=_make_progress_callback(progress_status, label=label),
-                pose_png=pose_png,
-                pose_strength=storage.get_pose_strength(chat_id),
-            )
-            await _send_and_store_result(message, chat_id, storage, images[0])
+            images = await next_images(progress_status, label)
+            await _send_and_store_result(message, chat_id, context.bot_data["storage"], images[0])
             progress_status.message_sent()
         await _finish_stream(
             status_message, f"Stream finished — hit the {STREAM_HARD_LIMIT}-image limit."

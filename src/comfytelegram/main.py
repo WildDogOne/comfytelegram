@@ -25,6 +25,7 @@ from comfytelegram.comfy_client import ComfyClient
 from comfytelegram.fav_menu import fav_callback, fav_command, favs_command
 from comfytelegram.handlers import (
     AGAIN_CALLBACK_PREFIX,
+    AGAIN_STREAM_CALLBACK_PREFIX,
     GENERATE_FROM_PROMPT_CALLBACK_PREFIX,
     HAND_POINT_CALLBACK_PREFIX,
     HAND_POINT_DENSITY_CALLBACK_PREFIX,
@@ -65,6 +66,7 @@ from comfytelegram.handlers import (
     stop_command,
     stream_cancel_callback,
     stream_command,
+    stream_from_snapshot_callback,
     switch_loras_callback,
     switch_model_pick_callback,
     tagcheck_command,
@@ -455,6 +457,11 @@ def build_application(settings: Settings) -> Application:
     application.add_handler(
         CallbackQueryHandler(
             switch_loras_callback, pattern=rf"^{LORA_SWITCH_TOGGLE_CALLBACK_PREFIX}"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            stream_from_snapshot_callback, pattern=rf"^{AGAIN_STREAM_CALLBACK_PREFIX}"
         )
     )
     application.add_handler(

@@ -8,6 +8,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **▶️ Stream** (next to "🔁 Generate Again" on every generation's "Done"
+  message): starts a `/stream` run from *that message's* generation — the
+  same snapshot scoping as Generate Again, so the prompt, checkpoint, size,
+  pose and LoRAs are frozen exactly as they were then, not the chat's
+  current overrides. Each iteration rolls a fresh seed and forces
+  `batch_size=1` regardless of the snapshot's own batch size, so it's the
+  same settings arriving as single images, one by one, until `/stop` or the
+  100-image cap; the streaming keyboard and `/stop` work exactly as for a
+  typed `/stream`.
+
 - **✂️ Remove BG and ⭕ Outline** (post-processing keyboard, page 2): the
   sticker workflow as two separate buttons. ✂️ Remove BG cuts the subject
   out to a transparent PNG (BiRefNet, ComfyUI core nodes — no custom node
