@@ -1132,15 +1132,16 @@ class Storage:
 
     def rename_favorite(self, user_id: int, old_name: str, new_name: str) -> bool:
         """Rename one of this user's favorites, keeping everything else.
-        Returns False (changing nothing) if `new_name` is already taken."""
+        Returns False (changing nothing) if `new_name` is already taken or
+        no favorite named `old_name` exists."""
         if self.get_favorite(user_id, new_name) is not None:
             return False
         with self._conn:
-            self._conn.execute(
+            cursor = self._conn.execute(
                 "UPDATE favorite SET name = ? WHERE user_id = ? AND name = ?",
                 (new_name, user_id, old_name),
             )
-        return True
+        return cursor.rowcount > 0
 
     def delete_favorite(self, user_id: int, name: str) -> bool:
         """Delete one of this user's favorites. Returns whether a row was

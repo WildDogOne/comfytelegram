@@ -309,6 +309,12 @@ def test_rename_favorite_refuses_a_taken_name(storage: Storage):
     assert storage.get_favorite(1, "wlop") is None
 
 
+def test_rename_favorite_reports_a_missing_name(storage: Storage):
+    """A 0-row UPDATE must not report success — the edit flow tells the
+    user "renamed" based on this return value."""
+    assert storage.rename_favorite(1, "nope", "w") is False
+
+
 # --- edit flow -------------------------------------------------------------
 
 
