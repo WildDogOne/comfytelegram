@@ -22,6 +22,34 @@
     checkpoint — it's just prompt text through `CLIPTextEncode`; a model
     profile's `positive_prompt_prefix` could carry DSL conventions.
 
+- **VRAM-aware batch-size clamp** (Nov 2026 code-review, owner wants it):
+  pre-flight check so a big `batch_size` never walks into
+  `Allocation on device`. Findings (already researched — don't re-research):
+  - ComfyUI auto-chunks VAE *decode* by free VRAM (and retries tiled),
+    but the KSampler does **not** split the latent batch — all N latents
+    sample together, so sampling is the OOM stage.
+  - An OOM is a caught `execution_error`: job fails, models unload,
+    server survives (and since the H-1 fix, the bot terminates on it
+    correctly).
+  - Inputs are free: `GET /system_stats` per-device `torch_vram_free`
+    already nets out loaded weights — no need to model fixed cost.
+    `ComfyClient` needs a `get_system_stats()` (two-liner).
+  - Estimate: `max_batch = 1 + floor((torch_vram_free − 1GB reserve) /
+    marginal)`; `marginal_MB ≈ C_model × (W·H)/1MP` (activations scale
+    with pixel count). C ≈ 800 SD1.5, ≈ 2000 SDXL/Illustrious,
+    ≈ 3000 Flux/Kontext. Verified against the 4090 (24GB): Illustrious
+    @1024² → torch_vram_free ≈ 15GB → safe batch ≈ 7 (matches field
+    reports of 4–8).
+  - Design: optional `batch_vram_mb_per_mp` key in `model_profiles/*.json`
+    (+ one `schema.py` field, conservative default); clamp *at queue time*
+    in `generation.py` (resolution + live VRAM known there) with a
+    "batch clamped 16→7 (VRAM estimate)" note, not a hard reject.
+    `settings_menu` keeps `batch_size` unbounded (owner decision — upper
+    bounds are the user's call).
+  - Caveats: attention's quadratic term only matters >1.5MP (tiling
+    territory anyway); `vram_free` is a snapshot another queued job can
+    eat; exclude detailer/upscale passes (they self-chunk).
+
 
 
 Ideas and follow-ups that were discussed but not built yet. When something
