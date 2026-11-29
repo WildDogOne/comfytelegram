@@ -4745,3 +4745,67 @@ async def test_crop_tap_on_a_telegram_only_row_stays_a_single_prefixed_name():
 
     stored_filename = storage.store_pending_result.call_args.args[3]
     assert stored_filename == f"{TELEGRAM_ONLY_FILENAME_PREFIX}cropped_edited_abc123.png"
+
+
+@pytest.mark.asyncio
+async def test_hand_point_callback_toasts_malformed_callback_data():
+    """A truncated `hp:` payload (stale keyboard) used to raise
+    ValueError on the 5-way unpack / the `int()` conversions."""
+    query = AsyncMock()
+    query.data = "hp:abc123"
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_user.id = 1
+
+    storage = MagicMock()
+    context = MagicMock()
+    context.bot_data = {"settings": MagicMock(allowed_user_ids=None), "storage": storage}
+
+    await hand_point_callback(update, context)
+
+    query.answer.assert_awaited_once_with(
+        "That button is from an older version of this bot.", show_alert=True
+    )
+    storage.get_pending_result.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_hand_point_density_callback_toasts_a_non_numeric_grid():
+    query = AsyncMock()
+    query.data = "hpz:abc123:fine"
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_user.id = 1
+
+    storage = MagicMock()
+    context = MagicMock()
+    context.bot_data = {"settings": MagicMock(allowed_user_ids=None), "storage": storage}
+
+    await hand_point_density_callback(update, context)
+
+    query.answer.assert_awaited_once_with(
+        "That button is from an older version of this bot.", show_alert=True
+    )
+    storage.get_pending_result.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_switch_loras_callback_toasts_a_truncated_toggle_payload():
+    """A `swl:` payload shorter than action+result_id used to raise on the
+    hard unpack; the toggle's mask/index halves are length-checked too."""
+    query = AsyncMock()
+    query.data = "swl:t"
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_user.id = 1
+
+    storage = MagicMock()
+    storage.get_pending_result.return_value = None
+    context = MagicMock()
+    context.bot_data = {"settings": MagicMock(allowed_user_ids=None), "storage": storage}
+
+    await switch_loras_callback(update, context)
+
+    query.answer.assert_awaited_once_with(
+        "That button is from an older version of this bot.", show_alert=True
+    )

@@ -57,10 +57,10 @@ from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import KeyboardButtonStyle
-from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from comfytelegram.auth import reject_if_unauthorized, reject_if_unauthorized_callback
+from comfytelegram.callback_data import STALE_KEYBOARD_TOAST, parse_callback_data
 from comfytelegram.civitai import (
     CivitaiLookupError,
     fetch_civitai_info,
@@ -380,7 +380,10 @@ async def lora_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await query.answer("No model selected — use /model first.", show_alert=True)
         return
 
-    parts = query.data.split(":")
+    parts = parse_callback_data(query.data, LORA_CALLBACK_PREFIX, 2)
+    if parts is None:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
     action = parts[1]
 
     if action == "noop":
@@ -419,9 +422,16 @@ async def lora_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     if action == "t":
+        # every index-addressed action re-validates its payload shape
+        # here — a truncated or non-numeric payload from a stale
+        # keyboard toasts instead of raising ValueError/IndexError
+        parts = parse_callback_data(query.data, LORA_CALLBACK_PREFIX, 3, int_fields=(2,))
+        if parts is None:
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
+        index = parts[2]
         profile = _resolve_effective_profile(context, chat_id, checkpoint)
-        index = int(parts[2])
-        if profile is None or index >= len(profile.loras):
+        if profile is None or not 0 <= index < len(profile.loras):
             await query.answer("That LoRA list changed — reopen /lora.", show_alert=True)
             return
         lora = profile.loras[index]
@@ -432,9 +442,13 @@ async def lora_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     if action == "f":
-        index = int(parts[2])
+        parts = parse_callback_data(query.data, LORA_CALLBACK_PREFIX, 3, int_fields=(2,))
+        if parts is None:
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
+        index = parts[2]
         profile = _resolve_effective_profile(context, chat_id, checkpoint)
-        if profile is None or index >= len(profile.loras):
+        if profile is None or not 0 <= index < len(profile.loras):
             await query.answer("That LoRA list changed — reopen /lora.", show_alert=True)
             return
         await query.answer()
@@ -442,9 +456,13 @@ async def lora_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     if action == "pr":
-        index = int(parts[2])
+        parts = parse_callback_data(query.data, LORA_CALLBACK_PREFIX, 3, int_fields=(2,))
+        if parts is None:
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
+        index = parts[2]
         profile = _resolve_effective_profile(context, chat_id, checkpoint)
-        if profile is None or index >= len(profile.loras):
+        if profile is None or not 0 <= index < len(profile.loras):
             await query.answer("That LoRA list changed — reopen /lora.", show_alert=True)
             return
         storage.clear_lora_strength_override(chat_id, checkpoint, profile.loras[index].name)
@@ -453,14 +471,23 @@ async def lora_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     if action in ("d", "c"):
+        # `lr:d:<code>:<index>:<delta>` / `lr:c:<code>:<index>` — the
+        # index must be numeric (the delta is a float, checked where it's
+        # used)
+        parts = parse_callback_data(
+            query.data, LORA_CALLBACK_PREFIX, 5 if action == "d" else 4, int_fields=(3,)
+        )
+        if parts is None:
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
         code = parts[2]
         field = _STRENGTH_FIELDS.get(code)
         if field is None:
             await query.answer("Unknown field.", show_alert=True)
             return
-        index = int(parts[3])
+        index = parts[3]
         profile = _resolve_effective_profile(context, chat_id, checkpoint)
-        if profile is None or index >= len(profile.loras):
+        if profile is None or not 0 <= index < len(profile.loras):
             await query.answer("That LoRA list changed — reopen /lora.", show_alert=True)
             return
         lora = profile.loras[index]
@@ -483,16 +510,28 @@ async def lora_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
             return
 
-        new_value = round(getattr(lora, field) + float(parts[4]), 2)
+        try:
+            delta = float(parts[4])
+        except ValueError:
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
+        new_value = round(getattr(lora, field) + delta, 2)
+        # clamp like `handlers._parse_pose_strength` — repeated "➖" must
+        # not drive the strength negative and store it
+        new_value = min(max(new_value, _STRENGTH_MIN), _STRENGTH_MAX)
         storage.set_lora_strength_override(chat_id, checkpoint, lora.name, field, new_value)
         await query.answer(f"{_STRENGTH_FIELD_LABELS[code]}: {_format_strength(new_value)}")
         await _show_lora_field(query, context, chat_id, checkpoint, index)
         return
 
     if action in ("i", "ir"):
+        parts = parse_callback_data(query.data, LORA_CALLBACK_PREFIX, 3, int_fields=(2,))
+        if parts is None:
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
+        index = parts[2]
         profile = _resolve_effective_profile(context, chat_id, checkpoint)
-        index = int(parts[2])
-        if profile is None or index >= len(profile.loras):
+        if profile is None or not 0 <= index < len(profile.loras):
             await query.answer("That LoRA list changed — reopen /lora.", show_alert=True)
             return
         loras_dir = settings.comfyui_loras_dir

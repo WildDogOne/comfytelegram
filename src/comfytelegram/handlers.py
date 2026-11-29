@@ -57,6 +57,7 @@ from comfytelegram.auth import (
     reject_if_unauthorized_callback,
     validate_webapp_init_data,
 )
+from comfytelegram.callback_data import STALE_KEYBOARD_TOAST, parse_callback_data
 from comfytelegram.comfy_client import (
     ComfyClient,
     ComfyUIError,
@@ -171,6 +172,14 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+#: Callback-data namespaces owned by this module (registered in `main.py`).
+#: `POSTPROCESS_CALLBACK_PREFIX` is the shared prefix of every `pp:<kind>`
+#: post-processing button; the three original kinds (`upscale`, `face`,
+#: `hand`, plus `homogenize`) live as bare keys in
+#: `POSTPROCESS_KEYBOARD_LABELS`/`POSTPROCESS_STATUS_LABELS` below.
+POSTPROCESS_CALLBACK_PREFIX = "pp:"
+MODEL_CALLBACK_PREFIX = "model:"
+CHARACTER_CALLBACK_PREFIX = "char:"
 POSTPROCESS_KEYBOARD_LABELS = {
     "upscale": "🔍 Upscale 4x",
     "homogenize": "🧵 Homogenize",
@@ -5363,9 +5372,12 @@ async def redo_tweak_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     if await reject_if_unauthorized_callback(query, user_id, settings):
         return
 
-    parts = query.data[len(REDO_TWEAK_CALLBACK_PREFIX) :].split(":")
-    mask_kind, result_id = parts[0], parts[1]
-    value = parts[2] if len(parts) > 2 else None
+    parts = parse_callback_data(query.data, REDO_TWEAK_CALLBACK_PREFIX, 3)
+    if parts is None:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
+    mask_kind, result_id = parts[1], parts[2]
+    value = parts[3] if len(parts) > 3 else None
     if mask_kind not in _DRAWN_MASK_KINDS:
         await query.answer()
         return
@@ -5508,7 +5520,11 @@ async def region_lora_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if await reject_if_unauthorized_callback(query, user_id, settings):
         return
 
-    _, result_id, which = query.data.split(":")
+    parts = parse_callback_data(query.data, REGION_LORA_CALLBACK_PREFIX, 3)
+    if parts is None:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
+    result_id, which = parts[1], parts[2]
     storage: Storage = context.bot_data["storage"]
     pending = storage.get_pending_result(result_id)
     if pending is None:
@@ -5600,8 +5616,12 @@ async def hand_point_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     if await reject_if_unauthorized_callback(query, user_id, settings):
         return
 
-    _, result_id, grid_size_str, row_str, col_str = query.data.split(":")
-    grid_size, row, col = int(grid_size_str), int(row_str), int(col_str)
+    parts = parse_callback_data(query.data, HAND_POINT_CALLBACK_PREFIX, 5, int_fields=(2, 3, 4))
+    if parts is None:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
+    result_id = parts[1]
+    grid_size, row, col = parts[2], parts[3], parts[4]
     storage: Storage = context.bot_data["storage"]
     pending = storage.get_pending_result(result_id)
     if pending is None:
@@ -5660,8 +5680,11 @@ async def hand_point_density_callback(update: Update, context: ContextTypes.DEFA
     if await reject_if_unauthorized_callback(query, user_id, settings):
         return
 
-    _, result_id, grid_size_str = query.data.split(":")
-    grid_size = int(grid_size_str)
+    parts = parse_callback_data(query.data, HAND_POINT_DENSITY_CALLBACK_PREFIX, 3, int_fields=(2,))
+    if parts is None:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
+    result_id, grid_size = parts[1], parts[2]
     storage: Storage = context.bot_data["storage"]
     pending = storage.get_pending_result(result_id)
     if pending is None:
@@ -5707,15 +5730,23 @@ async def switch_model_pick_callback(update: Update, context: ContextTypes.DEFAU
     if await reject_if_unauthorized_callback(query, user_id, settings):
         return
 
-    _, result_id, token = query.data.split(":", 2)
+    parts = parse_callback_data(query.data, SWITCH_MODEL_PICK_CALLBACK_PREFIX, 3)
+    if parts is None:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
+    result_id, token = parts[1], parts[2]
     if token == "close":
         await query.answer()
         await query.message.delete()
         return
 
     checkpoints: list[str] = context.bot_data.get("available_checkpoints", [])
-    index = int(token)
-    if index >= len(checkpoints):
+    try:
+        index = int(token)
+    except ValueError:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
+    if not 0 <= index < len(checkpoints):
         await query.answer("That model list is stale — tap 🔀 Switch Model again.", show_alert=True)
         return
 
@@ -5766,7 +5797,11 @@ async def switch_loras_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if await reject_if_unauthorized_callback(query, user_id, settings):
         return
 
-    _, action, result_id, *rest = query.data.split(":")
+    parts = parse_callback_data(query.data, LORA_SWITCH_TOGGLE_CALLBACK_PREFIX, 3)
+    if parts is None:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
+    action, result_id, *rest = parts[1:]
     if action == "c":
         await query.answer()
         await query.message.delete()
@@ -5786,8 +5821,15 @@ async def switch_loras_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if action == "t":
+        if len(rest) != 2:
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
         mask_hex, index_str = rest
-        mask = int(mask_hex, 16) ^ (1 << int(index_str))
+        try:
+            mask = int(mask_hex, 16) ^ (1 << int(index_str))
+        except ValueError:
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
         await query.answer()
         await query.edit_message_reply_markup(
             reply_markup=_lora_switch_keyboard(result_id, profile.loras, mask)
@@ -5795,8 +5837,15 @@ async def switch_loras_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     # action == "a"
+    if len(rest) != 1:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
     (mask_hex,) = rest
-    mask = int(mask_hex, 16)
+    try:
+        mask = int(mask_hex, 16)
+    except ValueError:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
     selected = [lora.to_spec() for i, lora in enumerate(profile.loras) if mask & (1 << i)]
     switched = replace(full_params, loras=selected)
     storage.store_pending_result(
@@ -5824,7 +5873,11 @@ async def again_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if await reject_if_unauthorized_callback(query, user_id, settings):
         return
 
-    _, snapshot_id = query.data.split(":", 1)
+    parts = parse_callback_data(query.data, AGAIN_CALLBACK_PREFIX, 2)
+    if parts is None:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
+    snapshot_id = parts[1]
     storage: Storage = context.bot_data["storage"]
     snapshot = storage.get_generation_snapshot(snapshot_id)
     if snapshot is None:
@@ -5950,7 +6003,11 @@ async def generate_from_prompt_callback(update: Update, context: ContextTypes.DE
     if await reject_if_unauthorized_callback(query, user_id, settings):
         return
 
-    _, prompt_id = query.data.split(":", 1)
+    parts = parse_callback_data(query.data, GENERATE_FROM_PROMPT_CALLBACK_PREFIX, 2)
+    if parts is None:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
+    prompt_id = parts[1]
     storage: Storage = context.bot_data["storage"]
     stored = storage.get_derived_prompt(prompt_id)
     if stored is None:

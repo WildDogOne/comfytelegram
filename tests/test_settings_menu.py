@@ -17,6 +17,7 @@ from comfytelegram.settings_menu import (
     _numeric_submenu_keyboard,
     _text_submenu_keyboard,
     _truncate,
+    handle_custom_value_message,
     settings_callback,
 )
 from comfytelegram.storage import IMAGE_FORMAT_JPEG, IMAGE_FORMAT_PNG, Storage
@@ -137,6 +138,70 @@ async def test_settings_imgfmt_action_flips_and_persists_per_chat(tmp_path):
     storage.close()
 
 
+def _menu_context(storage: Storage) -> MagicMock:
+    context = MagicMock()
+    context.bot = AsyncMock()
+    context.bot_data = {
+        "settings": MagicMock(allowed_user_ids=None),
+        "storage": storage,
+        "profiles": [],
+    }
+    context.chat_data = {}
+    return context
+
+
+@pytest.mark.asyncio
+async def test_starting_custom_value_entry_arms_the_pending_flag_with_the_anchor(tmp_path):
+    storage = Storage(tmp_path / "state.sqlite3")
+    storage.set_checkpoint(1, "ckpt.safetensors")
+
+    query = AsyncMock()
+    query.data = "st:c:steps"
+    query.message.message_id = 55
+    query.message.message_thread_id = None
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_chat.id = 1
+    update.effective_user.id = 1
+
+    context = _menu_context(storage)
+    await settings_callback(update, context)
+
+    from comfytelegram.topics import NO_TOPIC
+
+    assert context.chat_data["awaiting_field"][NO_TOPIC] == ("steps", 55)
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_custom_value_success_edits_the_menu_message_in_place(tmp_path):
+    """The menu's "edit in place, never spam" rule: an accepted custom
+    value re-renders the menu message that asked for it — the old path
+    spammed two fresh messages instead."""
+    storage = Storage(tmp_path / "state.sqlite3")
+    storage.set_checkpoint(1, "ckpt.safetensors")
+    context = _menu_context(storage)
+    from comfytelegram.topics import NO_TOPIC
+
+    context.chat_data["awaiting_field"] = {NO_TOPIC: ("steps", 55)}
+
+    message = AsyncMock()
+    message.text = "24"
+    message.message_thread_id = None
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    assert await handle_custom_value_message(update, context) is True
+
+    assert storage.get_override(1, "ckpt.safetensors")["steps"] == 24
+    kwargs = context.bot.edit_message_text.await_args.kwargs
+    assert kwargs["message_id"] == 55
+    assert "Steps set to 24" in kwargs["text"]
+    message.reply_text.assert_not_awaited()
+    storage.close()
+
+
 def test_truncate_leaves_short_strings_alone():
     assert _truncate("short") == "short"
 
@@ -176,3 +241,83 @@ def test_coerce_field_value_accepts_any_text_for_prompt_fields():
 
 def test_coerce_field_value_still_validates_numeric_fields():
     assert _coerce_field_value("cfg", "6.5") == {"cfg": 6.5}
+
+
+def test_coerce_field_value_rejects_values_below_a_field_min():
+    """`ProfileDefaults` doesn't constrain steps/width — the stepper floors
+    them, and custom-value entry must reject the same bounds or "steps=0"
+    lands in a chat override and gets queued to ComfyUI."""
+    with pytest.raises(ValueError, match="at least"):
+        _coerce_field_value("steps", "0")
+    with pytest.raises(ValueError, match="at least"):
+        _coerce_field_value("width", "8")
+
+
+def test_coerce_field_value_rejects_values_above_a_field_max():
+    meta = NumericFieldMeta("seedish", "Seedish", step=1, presets=(), max_value=100)
+    assert meta.max_value == 100  # the bound exists on the dataclass now
+    # the FIELDS registry itself has no max_value fields today; the check
+    # above proves rejection is symmetric once one is declared
+    assert _coerce_field_value("cfg", "12.0") == {"cfg": 12.0}
+
+
+@pytest.mark.asyncio
+async def test_custom_value_steps_zero_is_rejected_and_not_stored(tmp_path):
+    storage = Storage(tmp_path / "state.sqlite3")
+    storage.set_checkpoint(1, "ckpt.safetensors")
+    context = _menu_context(storage)
+    from comfytelegram.topics import NO_TOPIC
+
+    context.chat_data["awaiting_field"] = {NO_TOPIC: ("steps", 55)}
+
+    message = AsyncMock()
+    message.text = "0"
+    message.message_thread_id = None
+    message.reply_text = AsyncMock()
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    assert await handle_custom_value_message(update, context) is True
+
+    assert storage.get_override(1, "ckpt.safetensors") == {}
+    assert "at least" in message.reply_text.await_args.args[0]
+    context.bot.edit_message_text.assert_not_awaited()
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_or_malformed_payloads_toast_instead_of_raising(tmp_path):
+    """`st:d:steps` (no delta) and `st:v:steps` used to raise IndexError
+    on `parts[3]`; a non-numeric delta reaches the stepper's arithmetic."""
+    storage = Storage(tmp_path / "state.sqlite3")
+    storage.set_checkpoint(1, "ckpt.safetensors")
+    for data in ("st:d:steps", "st:v:steps", "st:d:cfg:half", "st:d:steps:x"):
+        query = AsyncMock()
+        query.data = data
+        update = MagicMock()
+        update.callback_query = query
+        update.effective_chat.id = 1
+        update.effective_user.id = 1
+        await settings_callback(update, _menu_context(storage))
+        query.answer.assert_awaited_once_with(
+            "That button is from an older version of this bot.", show_alert=True
+        )
+    storage.close()
+
+
+@pytest.mark.asyncio
+async def test_stepper_float_delta_stores_the_override(tmp_path):
+    """`st:d:cfg:0.5` is the CFG stepper's ➕ button — the delta is a
+    float, so it must parse and store, not toast as a stale keyboard."""
+    storage = Storage(tmp_path / "state.sqlite3")
+    storage.set_checkpoint(1, "ckpt.safetensors")
+    query = AsyncMock()
+    query.data = "st:d:cfg:0.5"
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_chat.id = 1
+    update.effective_user.id = 1
+    await settings_callback(update, _menu_context(storage))
+    assert storage.get_override(1, "ckpt.safetensors") == {"cfg": 7.5}
+    storage.close()

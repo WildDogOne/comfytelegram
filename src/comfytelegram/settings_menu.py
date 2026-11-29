@@ -31,6 +31,7 @@ from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from comfytelegram.auth import reject_if_unauthorized, reject_if_unauthorized_callback
+from comfytelegram.callback_data import STALE_KEYBOARD_TOAST, parse_callback_data
 from comfytelegram.comfy_client import ComfyClient, ComfyUIError
 from comfytelegram.message_text import message_text
 from comfytelegram.profiles import (
@@ -51,7 +52,11 @@ from comfytelegram.topics import pop_pending, set_pending
 class NumericFieldMeta:
     """A `GenerationParams` numeric field editable from `/settings`: stepper
     buttons of `step` size plus quick `presets`, optionally int-rounded
-    and/or floored at `min_value`."""
+    and/or bounded by `min_value`/`max_value`. The bounds are enforced on
+    every write path — the stepper clamps, `_coerce_field_value` rejects
+    custom values outside them (otherwise "✏️ Custom value" could store
+    `steps=0` or `width=8` straight into a chat override and queue it to
+    ComfyUI, which `ProfileDefaults` itself doesn't constrain)."""
 
     key: str
     label: str
@@ -59,6 +64,7 @@ class NumericFieldMeta:
     presets: tuple[float, ...]
     is_int: bool = False
     min_value: float | None = None
+    max_value: float | None = None
 
 
 @dataclass(frozen=True)
@@ -86,6 +92,9 @@ class TextFieldMeta:
 
 
 FieldMeta = NumericFieldMeta | EnumFieldMeta | TextFieldMeta
+
+#: This menu's callback-data namespace, registered in `main.py`.
+SETTINGS_CALLBACK_PREFIX = "st:"
 
 FIELDS: list[FieldMeta] = [
     NumericFieldMeta("cfg", "CFG", step=0.5, presets=(3.0, 4.0, 5.0, 6.0, 7.0, 8.0)),
@@ -173,10 +182,22 @@ def _coerce_field_value(field: str, raw_value: str) -> dict[str, Any]:
     """Turn a user-submitted string into a validated override dict for one
     field. Numeric/enum fields go through `ProfileDefaults` for type
     coercion and validation; prompt-prefix fields are free text, so any
-    string (including empty, to blank out a prefix) is accepted as-is."""
+    string (including empty, to blank out a prefix) is accepted as-is.
+    `NumericFieldMeta.min_value`/`max_value` are enforced here rather than
+    in `ProfileDefaults` (which has no constraints on those fields), so
+    both custom-value write paths reject `steps=0`/`width=8`-style values
+    the stepper would never produce."""
     if field in PROMPT_OVERRIDE_FIELDS:
         return {field: raw_value.strip()}
-    return ProfileDefaults.model_validate({field: raw_value}).model_dump(exclude_none=True)
+    coerced = ProfileDefaults.model_validate({field: raw_value}).model_dump(exclude_none=True)
+    meta = FIELDS_BY_KEY.get(field)
+    if isinstance(meta, NumericFieldMeta):
+        value = coerced[field]
+        if meta.min_value is not None and value < meta.min_value:
+            raise ValueError(f"{meta.label} must be at least {_format_value(meta.min_value)}")
+        if meta.max_value is not None and value > meta.max_value:
+            raise ValueError(f"{meta.label} must be at most {_format_value(meta.max_value)}")
+    return coerced
 
 
 def _curate(choices: list[str], preferred: tuple[str, ...], max_items: int = 12) -> list[str]:
@@ -453,7 +474,10 @@ async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.answer("No model selected — use /model first.", show_alert=True)
         return
 
-    parts = query.data.split(":")
+    parts = parse_callback_data(query.data, SETTINGS_CALLBACK_PREFIX, 2)
+    if parts is None:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
     action = parts[1]
 
     if action == "noop":
@@ -495,6 +519,11 @@ async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await _show_home(query, context, chat_id, checkpoint)
         return
 
+    # every remaining action is field-addressed — `st:` alone or a
+    # truncated `st:<action>` from an older keyboard stops here
+    if len(parts) < 3:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
     field = parts[2]
     meta = FIELDS_BY_KEY.get(field)
     if meta is None:
@@ -525,25 +554,50 @@ async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     if action == "d":
-        assert isinstance(meta, NumericFieldMeta)
+        # `isinstance` check rather than an `assert`: asserts vanish under
+        # `python -O`, and a stale keyboard's `st:d:` tap on a non-numeric
+        # field must not reach the arithmetic below
+        if not isinstance(meta, NumericFieldMeta):
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
+        # the delta is a float ("st:d:cfg:0.5"), so no `int_fields` here —
+        # only its presence is structural, the value is parsed below
+        parts = parse_callback_data(query.data, SETTINGS_CALLBACK_PREFIX, 4)
+        if parts is None:
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
+        try:
+            delta = float(parts[3])
+        except ValueError:
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
         profile, _ = _resolve_effective_profile(context, chat_id, checkpoint)
         current = getattr(_effective_params(checkpoint, profile), field)
-        new_value = current + float(parts[3])
+        new_value = current + delta
         if meta.is_int:
             new_value = round(new_value)
         if meta.min_value is not None:
             new_value = max(meta.min_value, new_value)
+        if meta.max_value is not None:
+            new_value = min(meta.max_value, new_value)
         storage.set_override_fields(chat_id, checkpoint, {field: new_value})
         await query.answer(f"{meta.label} set to {_format_value(new_value)}")
         await _show_field(query, context, chat_id, checkpoint, meta)
         return
 
     if action == "v":
+        parts = parse_callback_data(query.data, SETTINGS_CALLBACK_PREFIX, 4)
+        if parts is None:
+            await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+            return
         raw_value = parts[3]
         try:
             coerced = _coerce_field_value(field, raw_value)
         except ValidationError:
             await query.answer("Invalid value.", show_alert=True)
+            return
+        except ValueError as exc:
+            await query.answer(str(exc), show_alert=True)
             return
         storage.set_override_fields(chat_id, checkpoint, coerced)
         await query.answer(f"{meta.label} set to {_format_value(coerced[field])}")
@@ -572,6 +626,9 @@ async def handle_custom_value_message(update: Update, context: ContextTypes.DEFA
         coerced = _coerce_field_value(field, raw_value)
     except ValidationError as exc:
         await message.reply_text(f"Invalid value: {exc.errors()[0]['msg']}")
+        return True
+    except ValueError as exc:
+        await message.reply_text(str(exc))
         return True
 
     chat_id = update.effective_chat.id
