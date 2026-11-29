@@ -46,6 +46,7 @@ the only option, not a shortcut around one that already existed.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 from pathlib import Path
@@ -53,6 +54,24 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from comfytelegram.civitai import CivitaiLoraInfo
+
+logger = logging.getLogger(__name__)
+
+
+def _loads_json_or(raw: str | None, default: Any, column: str) -> Any:
+    """Parse a stored JSON blob, treating a corrupt cell as "no data"
+    (`default`) instead of raising. One half-written row (e.g. after a
+    hard kill on a bind mount) must not break every command that touches
+    that chat/checkpoint forever — log what was dropped so it can be
+    re-created, and let the caller fall back to its empty-value path."""
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        logger.warning("Discarding corrupt JSON in %s: %.120r", column, raw)
+        return default
+
 
 #: How long a post-processing button stays valid before its row is pruned.
 #: Generous on purpose — the whole point is surviving restarts and letting
@@ -394,7 +413,7 @@ class Storage:
             "SELECT overrides_json FROM profile_override WHERE chat_id = ? AND checkpoint = ?",
             (chat_id, checkpoint),
         ).fetchone()
-        return json.loads(row[0]) if row else {}
+        return _loads_json_or(row[0] if row else None, {}, "profile_override.overrides_json")
 
     def _save_override(self, chat_id: int, checkpoint: str, fields: dict[str, Any]) -> None:
         """Replace the stored override row for (chat_id, checkpoint) with
@@ -450,7 +469,7 @@ class Storage:
             "SELECT overrides_json FROM lora_override WHERE chat_id = ? AND checkpoint = ?",
             (chat_id, checkpoint),
         ).fetchone()
-        return json.loads(row[0]) if row else {}
+        return _loads_json_or(row[0] if row else None, {}, "lora_override.overrides_json")
 
     def set_lora_override(
         self, chat_id: int, checkpoint: str, lora_name: str, enabled: bool
@@ -491,7 +510,7 @@ class Storage:
             "SELECT overrides_json FROM lora_strength_override WHERE chat_id = ? AND checkpoint = ?",
             (chat_id, checkpoint),
         ).fetchone()
-        return json.loads(row[0]) if row else {}
+        return _loads_json_or(row[0] if row else None, {}, "lora_strength_override.overrides_json")
 
     def set_lora_strength_override(
         self, chat_id: int, checkpoint: str, lora_name: str, field: str, value: float
@@ -563,7 +582,9 @@ class Storage:
             "found": bool(found),
             "model_name": model_name,
             "base_model": base_model,
-            "trained_words": json.loads(trained_words_json) if trained_words_json else [],
+            "trained_words": _loads_json_or(
+                trained_words_json, [], "lora_civitai_cache.trained_words_json"
+            ),
             "civitai_url": civitai_url,
         }
 
@@ -639,11 +660,16 @@ class Storage:
         if row is None:
             return None
         chat_id, file_id, filename, base_params_json, noise_index = row
+        base_params = _loads_json_or(base_params_json, None, "pending_result.base_params_json")
+        if base_params is None:
+            # corrupt blob — better a "that button is too old" than a
+            # post-process run off half a parameter set
+            return None
         return {
             "chat_id": chat_id,
             "file_id": file_id,
             "filename": filename,
-            "base_params": json.loads(base_params_json),
+            "base_params": base_params,
             "noise_index": noise_index,
         }
 
@@ -777,7 +803,11 @@ class Storage:
         if row is None:
             return None
         chat_id, params_json = row
-        return {"chat_id": chat_id, "params": json.loads(params_json)}
+        params = _loads_json_or(params_json, None, "generation_snapshot.params_json")
+        if params is None:
+            # corrupt blob — the "🔁 Generate Again" button reads as expired
+            return None
+        return {"chat_id": chat_id, "params": params}
 
     def store_derived_prompt(
         self,

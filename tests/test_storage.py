@@ -485,3 +485,61 @@ def test_inpaint_redo_survives_reopen(tmp_path: Path):
         "detailer_disable_lora": None,
     }
     s2.close()
+
+
+# --- corrupt stored JSON blobs (M-9) ----------------------------------------
+
+
+def _corrupt(storage: Storage, table: str, column: str) -> None:
+    """Simulate a half-written cell (e.g. after a hard kill on a bind
+    mount): every JSON read of that column must degrade, not raise."""
+    storage._conn.execute(f"UPDATE {table} SET {column} = '{{broken'")
+    storage._conn.commit()
+
+
+def test_corrupt_override_degrades_to_empty(storage: Storage):
+    storage.set_checkpoint(1, "ckpt.safetensors")
+    storage.set_override_fields(1, "ckpt.safetensors", {"steps": 24})
+    _corrupt(storage, "profile_override", "overrides_json")
+    assert storage.get_override(1, "ckpt.safetensors") == {}
+    # and the write path still works on top of the recovered empty value
+    assert storage.set_override_fields(1, "ckpt.safetensors", {"steps": 12}) == {"steps": 12}
+
+
+def test_corrupt_lora_and_strength_overrides_degrade_to_empty(storage: Storage):
+    storage.set_checkpoint(1, "ckpt.safetensors")
+    storage.set_lora_override(1, "ckpt.safetensors", "lora.safetensors", False)
+    storage.set_lora_strength_override(
+        1, "ckpt.safetensors", "lora.safetensors", "strength_model", 0.5
+    )
+    _corrupt(storage, "lora_override", "overrides_json")
+    _corrupt(storage, "lora_strength_override", "overrides_json")
+    assert storage.get_lora_overrides(1, "ckpt.safetensors") == {}
+    assert storage.get_lora_strength_overrides(1, "ckpt.safetensors") == {}
+
+
+def test_corrupt_pending_result_reads_as_expired(storage: Storage):
+    storage.store_pending_result("r1", 1, "file123", "out.png", {"steps": 30})
+    _corrupt(storage, "pending_result", "base_params_json")
+    assert storage.get_pending_result("r1") is None
+
+
+def test_corrupt_generation_snapshot_reads_as_expired(storage: Storage):
+    storage.store_generation_snapshot("s1", 1, {"steps": 30})
+    _corrupt(storage, "generation_snapshot", "params_json")
+    assert storage.get_generation_snapshot("s1") is None
+
+
+def test_corrupt_civitai_cache_keeps_the_row_with_empty_words(storage: Storage):
+    storage.set_lora_civitai_cache(
+        "lora.safetensors",
+        "deadbeef",
+        CivitaiLoraInfo(
+            model_name="A", base_model="SDXL", trained_words=("a", "b"), civitai_url="https://x"
+        ),
+    )
+    _corrupt(storage, "lora_civitai_cache", "trained_words_json")
+    cached = storage.get_lora_civitai_cache("lora.safetensors")
+    assert cached is not None
+    assert cached["trained_words"] == []
+    assert cached["model_name"] == "A"
