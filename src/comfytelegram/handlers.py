@@ -69,6 +69,7 @@ from comfytelegram.generation import (
     GeneratedImage,
     add_sticker_outline,
     apply_region_loras,
+    crop_transparent_margins,
     detect_people,
     generate,
     has_region_loras,
@@ -330,10 +331,10 @@ PAINT_REGIONS_JOB_KIND = "regions"
 #: (`_set_pose_from_image`).
 COPY_POSE_CALLBACK_KIND = "copy_pose"
 
-#: "✂️ Remove BG" and "⭕ Outline" (keyboard page 2) — the sticker workflow,
-#: deliberately split into two buttons rather than one "do everything"
-#: pass: the cutout can be checked on its own before anything gets an
-#: outline, and the outline pass reuses the cutout's alpha channel instead
+#: "✂️ Remove BG", "⭕ Outline" and "🔲 Crop" (keyboard page 2) — the sticker
+#: workflow, deliberately split into three buttons rather than one "do
+#: everything" pass: the cutout can be checked on its own before anything gets
+#: an outline, and the outline pass reuses the cutout's alpha channel instead
 #: of segmenting a second time (`workflows.build_bg_removal` /
 #: `build_sticker_outline`). "✂️ Remove BG" runs immediately — nothing to
 #: tune. "⭕ Outline" first checks the image actually has alpha
@@ -341,9 +342,13 @@ COPY_POSE_CALLBACK_KIND = "copy_pose"
 #: (`_outline_width_keyboard`); the width kinds run it
 #: (`_run_cutout_and_send`). Widths are fractions of the source image's
 #: shorter side, so the border reads the same on a 512px draft and a 4x
-#: upscale.
+#: upscale. "🔲 Crop" (`CROP_CALLBACK_KIND`) trims the transparent margin a
+#: cutout leaves around the subject, aspect ratio unchanged — also immediate,
+#: also alpha-gated, and the only one of the three that never touches ComfyUI
+#: (`generation.crop_transparent_margins`).
 BG_REMOVE_CALLBACK_KIND = "remove_bg"
 OUTLINE_CALLBACK_KIND = "outline"
+CROP_CALLBACK_KIND = "crop"
 #: kind -> (outline as a fraction of the shorter image side, button label).
 OUTLINE_WIDTH_CALLBACK_KINDS = {
     "outline_thin": (0.0075, "Thin"),
@@ -748,7 +753,7 @@ def _post_process_keyboard(result_id: str, page: int = 1) -> InlineKeyboardMarku
     📥 Download file and 🐛 Show Prompt. Page 2 holds the rest — 🎨 Paint
     Regions and 🦴 Copy pose (both about a new generation rather than work
     on this one), 🧵 Homogenize,
-    the three analyzers, ✂️ Remove BG / ⭕ Outline (see
+    the three analyzers, ✂️ Remove BG / ⭕ Outline / 🔲 Crop (see
     `BG_REMOVE_CALLBACK_KIND` — output variants rather than another
     refinement of the same image, so they sit with the page-2 one-offs),
     and 🔀 Switch Model / 🎛 LoRAs (see
@@ -811,6 +816,9 @@ def _post_process_keyboard(result_id: str, page: int = 1) -> InlineKeyboardMarku
                     ),
                     InlineKeyboardButton(
                         "⭕ Outline", callback_data=f"pp:{OUTLINE_CALLBACK_KIND}:{result_id}"
+                    ),
+                    InlineKeyboardButton(
+                        "🔲 Crop", callback_data=f"pp:{CROP_CALLBACK_KIND}:{result_id}"
                     ),
                 ],
                 [
@@ -4624,7 +4632,11 @@ async def postprocess_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     `_outline_width_keyboard`'s Thin/Medium/Thick choice, whose three
     `OUTLINE_WIDTH_CALLBACK_KINDS` taps run the outline pass. Both kinds
     send the transparent-PNG + sticker-preview pair
-    (`_run_cutout_and_send`/`_send_cutout_pair`)."""
+    (`_run_cutout_and_send`/`_send_cutout_pair`). A `"crop"` tap
+    (`CROP_CALLBACK_KIND`) is alpha-gated the same way and then crops the
+    transparent margin locally — no ComfyUI graph, so it goes through
+    `_run_crop_and_send`, which shares `_send_cutout_pair` with the other
+    two."""
     query = update.callback_query
     settings: Settings = context.bot_data["settings"]
     user_id = update.effective_user.id if update.effective_user else None
@@ -5065,6 +5077,24 @@ async def postprocess_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             result_id,
             OUTLINE_WIDTH_CALLBACK_KINDS[kind][0],
         )
+        return
+
+    if kind == CROP_CALLBACK_KIND:
+        source_bytes = await _fetch_source_image(
+            client,
+            context.bot,
+            pending["filename"],
+            pending["file_id"],
+            on_fallback=_source_fallback_notifier(query.message),
+        )
+        if not await asyncio.to_thread(_has_alpha, source_bytes):
+            await query.message.reply_text(
+                "🔲 Crop trims the transparent space around a subject, and this "
+                "image has none — run ✂️ Remove BG first and tap Crop on its "
+                "result."
+            )
+            return
+        await _run_crop_and_send(query, context, pending, full_params, source_bytes)
         return
 
     if kind == HAND_MANUAL_CALLBACK_KIND:
@@ -6922,6 +6952,71 @@ async def _run_cutout_and_send(
 
     await status_message.delete()
     await _send_cutout_pair(anchor, pending, storage, result)
+
+
+async def _run_crop_and_send(
+    query,
+    context: ContextTypes.DEFAULT_TYPE,
+    pending: dict,
+    full_params: GenerationParams,
+    source_bytes: bytes,
+) -> None:
+    """The "🔲 Crop" button: cut the transparent margin around an already
+    transparent subject while keeping the source's aspect ratio
+    (`generation.crop_transparent_margins`).
+
+    Not folded into `_run_cutout_and_send` even though the send is identical:
+    that function's reason to exist is the ComfyUI round-trip — fetch,
+    upload, queue, collect, progress events — and none of that happens here.
+    Cropping a known alpha channel is geometry, so the caller hands over the
+    bytes it already needed for the `_has_alpha` gate and this is just the
+    Pillow call plus `_send_cutout_pair`. The status message still brackets
+    the work (the source fetch above it is the slow part) and errors are
+    reported into it like everywhere else — which is why the failure path
+    can't share `_run_reporting_errors` here: that returns None for
+    "already reported", and this pass has a second, non-error reason to
+    return nothing at all.
+
+    The rename below is the one genuinely new thing. Both other cutout passes
+    come back with a ComfyUI output filename, and `_fetch_source_image`
+    prefers ComfyUI's `/view` copy — for a crop no such file was ever
+    written, so the row gets `TELEGRAM_ONLY_FILENAME_PREFIX` (same reasoning
+    as `_kontext_painted_result`) and a follow-up Outline tap reads
+    Telegram's lossless document copy instead of walking into a failed
+    lookup and its fallback notice.
+
+    `source_bytes` is the source's own PNG, alpha intact."""
+    storage: Storage = context.bot_data["storage"]
+    anchor = query.message
+    status_message = await start_reply_status(context.bot_data, anchor, "Cropping…")
+
+    # The prefix is stripped from the *source* name before it is reused in the
+    # result name, so cropping an uploaded edit (`tgonly_edited_…`) yields
+    # `tgonly_cropped_edited_…` rather than stacking a second prefix — every
+    # reader here only checks `startswith`, but the name is what the user sees
+    # as the Telegram document filename.
+    source_filename = pending["filename"].removeprefix(TELEGRAM_ONLY_FILENAME_PREFIX)
+    try:
+        cropped = await asyncio.to_thread(
+            crop_transparent_margins, source_bytes, source_filename, full_params
+        )
+    except Exception:
+        logger.exception("Unexpected error during crop")
+        await status_message.edit_text("Crop failed with an unexpected error.")
+        return
+    if cropped is None:
+        await status_message.edit_text(
+            "🔲 Nothing to crop — no empty transparent space left to cut at this aspect ratio."
+        )
+        return
+
+    await status_message.delete()
+    await _send_cutout_pair(
+        anchor,
+        pending,
+        storage,
+        replace(cropped, filename=f"{TELEGRAM_ONLY_FILENAME_PREFIX}{cropped.filename}"),
+    )
 
 
 async def _send_cutout_pair(

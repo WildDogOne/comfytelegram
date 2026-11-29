@@ -29,6 +29,18 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   stage: `birefnet.safetensors` from huggingface.co/Comfy-Org/BiRefNet
   into `ComfyUI/models/background_removal/`.
 
+- **🔲 Crop** (post-processing keyboard, page 2, next to ✂️ Remove BG and
+  ⭕ Outline): cuts the empty transparent border a cutout leaves around the
+  subject, so the sticker isn't mostly air. Keeps the image's aspect ratio —
+  the subject's bounding box is grown to the source's ratio rather than the
+  picture being cropped to the subject's shape, so the result still fits
+  everything downstream. A small margin (2% of the subject) is kept so the
+  soft edge isn't cut off, faint alpha halos from the cutout don't hold the
+  crop open, and the subject stays where it was in the frame. Works on any
+  transparent result, including ⭕ Outline's own output, and it's pure
+  geometry — no ComfyUI queue, no model, no extra file to stage. Says so when
+  there's nothing to cut (a subject that already fills the frame).
+
 - **"🔍 Upscale 4x" → ✏️ Prompt**: upscale with your own prompt instead of
   the one the image was generated with. Tapping it first replies with a
   copyable copy of the prompt that pass is currently conditioned on (📋 Copy

@@ -22,6 +22,7 @@ from comfytelegram.handlers import (
     BACK_CALLBACK_KIND,
     BG_REMOVE_CALLBACK_KIND,
     COPY_POSE_CALLBACK_KIND,
+    CROP_CALLBACK_KIND,
     DETAIL_PROMPT_CALLBACK_KIND,
     DRAWN_MASK_REDO4_COUNT,
     DRAWN_MASK_REDO_IN_FLIGHT,
@@ -47,6 +48,7 @@ from comfytelegram.handlers import (
     SWITCH_MODEL_CALLBACK_KIND,
     SWITCH_MODEL_PICK_CALLBACK_PREFIX,
     TAGCHECK_TOKEN_LIMIT,
+    TELEGRAM_ONLY_FILENAME_PREFIX,
     TELEGRAM_PHOTO_SIZE_LIMIT,
     TELEGRAM_STICKER_SIZE_LIMIT,
     UPSCALE_CUSTOM_CALLBACK_KIND,
@@ -243,7 +245,11 @@ def test_post_process_keyboard_page_two_holds_the_rest_and_a_way_back():
         [f"pp:{PAINT_REGIONS_CALLBACK_KIND}:abc123", f"pp:{COPY_POSE_CALLBACK_KIND}:abc123"],
         ["pp:homogenize:abc123", "pp:analyze_only:abc123"],
         ["pp:deep_analyze:abc123", f"pp:{ANALYZE_PROMPT_CALLBACK_KIND}:abc123"],
-        [f"pp:{BG_REMOVE_CALLBACK_KIND}:abc123", f"pp:{OUTLINE_CALLBACK_KIND}:abc123"],
+        [
+            f"pp:{BG_REMOVE_CALLBACK_KIND}:abc123",
+            f"pp:{OUTLINE_CALLBACK_KIND}:abc123",
+            f"pp:{CROP_CALLBACK_KIND}:abc123",
+        ],
         [f"pp:{SWITCH_MODEL_CALLBACK_KIND}:abc123", f"pp:{LORA_SWITCH_CALLBACK_KIND}:abc123"],
         [f"pp:{BACK_CALLBACK_KIND}:abc123"],
     ]
@@ -4610,3 +4616,132 @@ async def test_outline_tap_on_an_opaque_image_hints_instead_of_queuing():
     assert "Remove BG" in hint
     for call in query.message.reply_text.await_args_list:
         assert "reply_markup" not in call.kwargs  # no width keyboard shown
+
+
+def _cutout_source_png(width: int, height: int, box: tuple[int, int, int, int]) -> bytes:
+    """A transparent PNG with one opaque rectangle (`box`) — what a ✂️ Remove
+    BG result looks like, and the source every "🔲 Crop" tap below feeds in."""
+    from PIL import ImageDraw
+
+    im = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    ImageDraw.Draw(im).rectangle(box, fill=(255, 0, 0, 255))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _crop_tap_context(source: bytes) -> tuple[MagicMock, MagicMock]:
+    """A `pp:crop` tap whose pending result downloads as `source` (through the
+    Telegram fallback, as in every other post-processing test here)."""
+    query = AsyncMock()
+    query.data = f"pp:{CROP_CALLBACK_KIND}:abc123"
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_user.id = 1
+    profile = ModelProfile(match=["*"], display_name="x")
+    storage = _pending_result_mock(profile, "a fox")
+    storage.get_image_format.return_value = "png"
+    context = _postprocess_context(storage, profile)
+    context.bot.get_file = AsyncMock(
+        return_value=MagicMock(download_as_bytearray=AsyncMock(return_value=bytearray(source)))
+    )
+    return update, context
+
+
+@pytest.mark.asyncio
+async def test_crop_tap_on_an_opaque_image_hints_instead_of_cropping():
+    """Same alpha gate as ⭕ Outline: without transparency there is no empty
+    space to find, and cropping an opaque frame is just cutting the picture."""
+    jpeg = io.BytesIO()
+    Image.new("RGB", (600, 400)).save(jpeg, format="JPEG")
+    update, context = _crop_tap_context(jpeg.getvalue())
+
+    await postprocess_callback(update, context)
+
+    hint = update.callback_query.message.reply_text.await_args_list[-1].args[0]
+    assert "Remove BG" in hint
+    update.callback_query.message.reply_sticker.assert_not_awaited()
+    context.bot_data["storage"].store_pending_result.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_crop_tap_crops_locally_and_its_row_points_at_telegrams_copy():
+    """The crop is geometry, not a ComfyUI pass: nothing is queued, and the
+    result goes out as the usual sticker + transparent-PNG pair, cropped to
+    556x313 from a 1600x900 source at the same 16:9 ratio.
+
+    The stored `filename` matters more here than in the other two cutout
+    passes: ComfyUI never wrote this file, so the row has to carry
+    `TELEGRAM_ONLY_FILENAME_PREFIX` — otherwise the next tap on the result
+    (`⭕ Outline`, "📥 Download file") walks into a doomed `/view` lookup and
+    its fallback notice, the trap `_kontext_painted_result` exists for."""
+    update, context = _crop_tap_context(_cutout_source_png(1600, 900, (400, 300, 700, 600)))
+    client = context.bot_data["comfy_client"]
+
+    await postprocess_callback(update, context)
+
+    client.queue_prompt.assert_not_called()
+    query = update.callback_query
+    query.message.reply_sticker.assert_awaited_once()
+    query.message.reply_document.assert_awaited_once()
+    document = query.message.reply_document.await_args.kwargs["document"]
+    assert Image.open(io.BytesIO(document.getvalue())).size == (556, 313)
+    stored_filename = context.bot_data["storage"].store_pending_result.call_args.args[3]
+    assert stored_filename.startswith(TELEGRAM_ONLY_FILENAME_PREFIX)
+
+
+@pytest.mark.asyncio
+async def test_crop_tap_says_so_when_the_subject_already_fills_the_frame():
+    """Alpha, so the gate passes — but the subject spans the canvas' full
+    height, and an aspect-locked crop cannot trim the sides without changing
+    the ratio. A "nothing to crop" note beats sending the same image twice."""
+    update, context = _crop_tap_context(_cutout_source_png(1600, 900, (600, 0, 1000, 899)))
+
+    await postprocess_callback(update, context)
+
+    query = update.callback_query
+    query.message.reply_sticker.assert_not_awaited()
+    query.message.reply_document.assert_not_awaited()
+    context.bot_data["storage"].store_pending_result.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_crop_tap_reports_an_unexpected_error_without_sending_anything():
+    """The branch that justifies not reusing `_run_reporting_errors`: a real
+    failure has to stay distinguishable from "nothing to crop", and the status
+    message has to resolve either way rather than sit there saying "Cropping…"
+    forever."""
+    from comfytelegram.handlers import start_reply_status  # noqa: F401  (patch target exists)
+
+    update, context = _crop_tap_context(_cutout_source_png(1600, 900, (400, 300, 700, 600)))
+    status = MagicMock()
+    status.edit_text = AsyncMock()
+    status.delete = AsyncMock()
+    with (
+        patch("comfytelegram.handlers.start_reply_status", new=AsyncMock(return_value=status)),
+        patch("comfytelegram.handlers.crop_transparent_margins", side_effect=ValueError("bad png")),
+    ):
+        await postprocess_callback(update, context)
+
+    assert "unexpected error" in status.edit_text.await_args.args[0]
+    status.delete.assert_not_awaited()
+    query = update.callback_query
+    query.message.reply_sticker.assert_not_awaited()
+    query.message.reply_document.assert_not_awaited()
+    context.bot_data["storage"].store_pending_result.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_crop_tap_on_a_telegram_only_row_stays_a_single_prefixed_name():
+    """Cropping an uploaded edit (`tgonly_edited_…`) must not stack prefixes:
+    the source name is stripped before `cropped_` is applied, so the Telegram
+    document the user downloads is `tgonly_cropped_edited_…`, not
+    `tgonly_cropped_tgonly_edited_…`."""
+    update, context = _crop_tap_context(_cutout_source_png(1600, 900, (400, 300, 700, 600)))
+    storage = context.bot_data["storage"]
+    storage.get_pending_result.return_value["filename"] = "tgonly_edited_abc123.png"
+
+    await postprocess_callback(update, context)
+
+    stored_filename = storage.store_pending_result.call_args.args[3]
+    assert stored_filename == f"{TELEGRAM_ONLY_FILENAME_PREFIX}cropped_edited_abc123.png"

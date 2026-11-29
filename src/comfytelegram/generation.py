@@ -1758,6 +1758,105 @@ async def add_sticker_outline(
     return GeneratedImage(data=data, filename=filename, full_params=full_params)
 
 
+#: Alpha below this counts as empty when `crop_transparent_margins` looks for
+#: the subject. A cutout's antialiased edge trails off through low alpha
+#: values, and counting those as subject keeps a halo of dead canvas inside
+#: the crop — the one thing the button is supposed to remove.
+CROP_ALPHA_THRESHOLD = 8
+#: Breathing room the crop keeps around the subject, as a share of the longer
+#: side of its bounding box. A flush crop cuts into that antialiased edge and
+#: leaves the subject pressed against the frame; 2% is enough for both while
+#: still cutting the empty space away.
+CROP_PADDING_FRACTION = 0.02
+
+
+def _aspect_locked_crop_box(
+    size: tuple[int, int], bbox: tuple[int, int, int, int] | None
+) -> tuple[int, int, int, int] | None:
+    """The crop box for `crop_transparent_margins`: `bbox` (the subject's
+    bounding box) padded by `CROP_PADDING_FRACTION` and then grown along its
+    roomier axis until it has the *source image's* aspect ratio, kept centred
+    on the subject and clamped inside the canvas. Returns None when there is
+    nothing to cut: no subject at all, or an aspect-locked box that already
+    is the whole canvas.
+
+    Growing rather than shrinking is what makes the box fit: the canvas has
+    the target ratio, so a box with that ratio fits whenever its other side
+    does — `bbox_h <= height` implies `bbox_h * width / height <= width`,
+    which is why the rounding below can never overshoot the canvas (and can
+    never go under the padded bbox either, since that one is strictly
+    narrower in this ratio). Round-half-up rather than floor: the grown axis
+    is exact either way, but a floor leaves the *other* axis off by up to
+    `width/height` px on an extreme bbox (a 1px-tall subject in a 16:9 canvas
+    measures 1.44px of drift), and rounding halves that worst case."""
+    width, height = size
+    if bbox is None:
+        return None
+    pad = max(2, round(CROP_PADDING_FRACTION * max(bbox[2] - bbox[0], bbox[3] - bbox[1])))
+    left, top = max(0, bbox[0] - pad), max(0, bbox[1] - pad)
+    right, bottom = min(width, bbox[2] + pad), min(height, bbox[3] + pad)
+    box_w, box_h = right - left, bottom - top
+    if box_w * height < box_h * width:
+        box_w = (box_h * width + height // 2) // height
+    elif box_w * height > box_h * width:
+        box_h = (box_w * height + width // 2) // width
+    left = min(max(0, (left + right - box_w) // 2), width - box_w)
+    top = min(max(0, (top + bottom - box_h) // 2), height - box_h)
+    # Checked after the expansion, not before: a subject that spans the
+    # canvas in the ratio's binding direction (full-height in a landscape
+    # image) can't be trimmed at all without changing the ratio, and
+    # re-sending the same image is worse than saying so.
+    if (left, top, left + box_w, top + box_h) == (0, 0, width, height):
+        return None
+    return left, top, left + box_w, top + box_h
+
+
+def crop_transparent_margins(
+    source_image: bytes,
+    source_filename: str,
+    full_params: GenerationParams,
+) -> GeneratedImage | None:
+    """Cut the empty transparent border off a cutout while keeping the
+    source's aspect ratio — the "🔲 Crop" button, the third step of the
+    sticker workflow after ✂️ Remove BG and ⭕ Outline.
+
+    Deliberately not a ComfyUI pass: trimming a known alpha channel is
+    geometry, not inference, so this runs locally in Pillow — no upload, no
+    queue, no model, and it works on any transparent result (a bare cutout,
+    an outlined sticker, an uploaded PNG). The bounding box comes from the
+    alpha channel thresholded at `CROP_ALPHA_THRESHOLD`; the box is then made
+    aspect-locked to the source (see `_aspect_locked_crop_box`), which is the
+    whole point: the free-form alpha bbox would change the ratio and give the
+    next pass a different shape to work on.
+
+    Returns None when there is nothing to cut — an image that is fully
+    transparent, or a subject that already fills the frame — so the caller
+    can say so instead of sending a copy of the same image back.
+    `handlers._run_crop_and_send` renames the result to a
+    `TELEGRAM_ONLY_FILENAME_PREFIX` name: unlike the other two passes nothing
+    was ever written to ComfyUI's output folder, so Telegram's copy is the
+    only one a follow-up tap can read."""
+    with Image.open(io.BytesIO(source_image)) as im:
+        rgba = im.convert("RGBA")
+        # lookup-table `point` rather than a lambda: everything below the
+        # threshold becomes 0, `getbbox` then boxes the non-zero part
+        bbox = (
+            rgba.getchannel("A")
+            .point([0] * CROP_ALPHA_THRESHOLD + [255] * (256 - CROP_ALPHA_THRESHOLD))
+            .getbbox()
+        )
+        box = _aspect_locked_crop_box(rgba.size, bbox)
+        if box is None:
+            return None
+        cropped = rgba.crop(box)
+    buf = io.BytesIO()
+    cropped.save(buf, format="PNG")
+    data, filename = _tag_images(
+        [(buf.getvalue(), f"cropped_{source_filename}")], full_params, kind="crop", graph={}
+    )[0]
+    return GeneratedImage(data=data, filename=filename, full_params=full_params)
+
+
 async def repeat(
     client: ComfyClient,
     full_params: GenerationParams,

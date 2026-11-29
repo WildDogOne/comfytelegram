@@ -2155,3 +2155,154 @@ async def test_kontext_edit_painted_with_an_empty_mask_falls_back_to_the_whole_i
     # The whole-image path, not a crop: the full frame scaled to its bucket.
     (sent,) = uploaded
     assert Image.open(io.BytesIO(sent)).size == (1184, 880)
+
+
+def _cutout_png(
+    width: int,
+    height: int,
+    box: tuple[int, int, int, int] | None,
+    extra: tuple[tuple[int, int, int, int], int] | None = None,
+) -> bytes:
+    """A transparent RGBA PNG with one filled rectangle (`box`, PIL's
+    `(x0, y0, x1, y1)`) — the shape of a ✂️ Remove BG result: subject in the
+    middle, dead transparent canvas around it. `box=None` is a fully
+    transparent canvas; `extra` adds a second `(box, alpha)` rectangle for
+    tests that need a soft or faint region."""
+    from PIL import ImageDraw
+
+    im = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(im)
+    if box is not None:
+        draw.rectangle(box, fill=(255, 0, 0, 255))
+    if extra is not None:
+        draw.rectangle(extra[0], fill=(255, 0, 0, extra[1]))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _crop_params() -> GenerationParams:
+    return GenerationParams(
+        checkpoint="fluffyfurry.safetensors", positive_prompt="a fox", negative_prompt=""
+    )
+
+
+def test_crop_transparent_margins_cuts_the_canvas_but_not_the_ratio():
+    """The whole point of the button: the empty border goes away, the source's
+    aspect ratio stays. A square subject in a 16:9 frame has to grow its box
+    sideways rather than shrink it — measured: bbox (400,300,701,601), 6px of
+    padding (2% of the 301px side), grown from 313x313 to 16:9 = 556x313."""
+    result = generation.crop_transparent_margins(
+        _cutout_png(1600, 900, (400, 300, 700, 600)), "cut.png", _crop_params()
+    )
+
+    assert result is not None
+    image = Image.open(io.BytesIO(result.data))
+    assert image.size == (556, 313)
+    assert abs(image.width / image.height - 1600 / 900) < 0.01
+    assert image.width < 1600 and image.height < 900
+    assert image.mode == "RGBA"
+
+
+def test_crop_transparent_margins_keeps_the_subject_centred_and_off_the_edge():
+    """The box is centred on the subject, and the padding keeps its antialiased
+    edge from being cut off — flush against the frame is what a sticker looks
+    bad with."""
+    result = generation.crop_transparent_margins(
+        _cutout_png(1600, 900, (400, 300, 700, 600)), "cut.png", _crop_params()
+    )
+    assert result is not None
+
+    image = Image.open(io.BytesIO(result.data))
+    bbox = image.getchannel("A").getbbox()
+    assert bbox == (128, 6, 429, 307)
+    assert all(
+        margin >= 2 for margin in (bbox[0], bbox[1], image.width - bbox[2], image.height - bbox[3])
+    )
+    # centred: the subject's centre and the canvas' centre agree to a pixel
+    assert abs((bbox[0] + bbox[2]) / 2 - image.width / 2) <= 1
+    assert abs((bbox[1] + bbox[3]) / 2 - image.height / 2) <= 1
+
+
+def test_crop_transparent_margins_ignores_a_faint_alpha_halo():
+    """A stray alpha-3 pixel across the canvas must not hold the crop open:
+    the threshold below `CROP_ALPHA_THRESHOLD` counts as empty, or the button
+    would cut nothing at all on a soft-edged cutout."""
+    with_halo = generation.crop_transparent_margins(
+        _cutout_png(1600, 900, (400, 300, 700, 600), extra=((1500, 800, 1502, 802), 3)),
+        "cut.png",
+        _crop_params(),
+    )
+
+    assert with_halo is not None
+    assert Image.open(io.BytesIO(with_halo.data)).size == (556, 313)
+
+
+@pytest.mark.parametrize(
+    "size, bbox",
+    [
+        # the extremes of what a BiRefNet mask can leave behind: a near-line
+        # subject, a subject pinned to an edge, both orientations
+        ((1600, 900), (533, 0, 800, 1)),
+        ((900, 1600), (0, 533, 1, 800)),
+        ((1600, 900), (0, 0, 1, 700)),
+        ((1024, 1024), (1023, 1023, 1024, 1024)),
+        ((1344, 1824), (200, 1500, 1100, 1700)),
+    ],
+)
+def test_crop_transparent_margins_ratio_holds_on_both_axes(size, bbox):
+    """Not just the axis that gets grown: a floor on the grown side leaves the
+    *other* axis off by up to `width/height` px (1.44px for the 1px-tall
+    subject in a 16:9 canvas), which is why the growth rounds instead. Both
+    axes have to stay within a pixel of the source ratio, or the crop quietly
+    changes the shape of the frame."""
+    width, height = size
+
+    box = generation._aspect_locked_crop_box(size, bbox)
+
+    assert box is not None
+    box_w, box_h = box[2] - box[0], box[3] - box[1]
+    assert abs(box_w / box_h - width / height) < 1 / box_h
+    assert abs(box_h / box_w - height / width) < 1 / box_w
+
+
+@pytest.mark.parametrize(
+    "box, extra",
+    [
+        # nothing but transparency: no subject to crop to
+        (None, None),
+        # subject already fills the frame: the padded box is the whole canvas
+        ((0, 0, 1599, 899), None),
+        # full-height subject in a 16:9 frame: trimming the sides would
+        # change the ratio, so an aspect-locked crop can do nothing here
+        ((600, 0, 1000, 899), None),
+    ],
+)
+def test_crop_transparent_margins_declines_when_there_is_nothing_to_cut(box, extra):
+    """None, not a duplicate of the source: the caller turns it into a
+    "nothing to crop" note instead of sending the same image twice."""
+    assert (
+        generation.crop_transparent_margins(
+            _cutout_png(1600, 900, box, extra), "c.png", _crop_params()
+        )
+        is None
+    )
+
+
+def test_crop_transparent_margins_keeps_soft_edges_and_tags_the_result():
+    """A semi-transparent edge survives at its own alpha (a plain box crop, so
+    nothing premultiplies anything), and the result still carries the source's
+    params so its own post-processing keyboard keeps working."""
+    result = generation.crop_transparent_margins(
+        _cutout_png(1600, 900, (400, 300, 700, 600), extra=((701, 300, 740, 600), 128)),
+        "cut.png",
+        _crop_params(),
+    )
+    assert result is not None
+
+    image = Image.open(io.BytesIO(result.data))
+    alpha_histogram = image.getchannel("A").histogram()
+    assert alpha_histogram[0] and alpha_histogram[128] and alpha_histogram[255]
+    metadata = extract_metadata(result.data)
+    assert metadata["kind"] == "crop"
+    assert metadata["params"]["positive_prompt"] == "a fox"
