@@ -880,6 +880,44 @@ def _tag_images(
     ]
 
 
+async def _run_txt2img(
+    client: ComfyClient,
+    params: GenerationParams,
+    *,
+    kind: str,
+    on_progress: ProgressCallback | None = None,
+    auto_region_loras: bool = False,
+    on_stage: StageCallback | None = None,
+    profiles: list[ModelProfile] | None = None,
+) -> list[GeneratedImage]:
+    """The shared txt2img pipeline behind `generate` and `repeat`: build
+    the graph, upload its image inputs (pose/region masks), run it, tag
+    every output with the params it came from, split a batch into one
+    `GeneratedImage` per picture, and optionally run each region's own
+    LoRA pass over the results. `kind` only labels the log line and the
+    images' stored metadata (`"txt2img"` vs `"repeat"`)."""
+    prompt_graph, save_node_id = build_txt2img(params)
+    logger.info(
+        "Submitting %s: checkpoint=%s cfg=%s steps=%s regions=%s pose=%s",
+        kind,
+        params.checkpoint,
+        params.cfg,
+        params.steps,
+        len(params.regions),
+        params.pose_png is not None,
+    )
+
+    await _upload_graph_inputs(client, params)
+    raw, _history = await _run_graph(client, prompt_graph, save_node_id, on_progress=on_progress)
+    raw = _tag_images(raw, params, kind=kind, graph=prompt_graph, batch=True)
+    images = _batch_images(raw, params)
+    if auto_region_loras:
+        images = await _apply_region_loras_to_all(
+            client, images, profiles=profiles, on_stage=on_stage
+        )
+    return images
+
+
 async def generate(
     client: ComfyClient,
     checkpoint: str,
@@ -937,25 +975,18 @@ async def generate(
         params = _with_pose(params, pose_png, overrides or {})
         if pose_strength is not None:
             params = replace(params, pose_controlnet_strength=pose_strength)
-    prompt_graph, save_node_id = build_txt2img(params)
-    logger.info(
-        "Submitting txt2img: checkpoint=%s cfg=%s steps=%s regions=%s pose=%s",
-        checkpoint,
-        params.cfg,
-        params.steps,
-        len(params.regions),
-        params.pose_png is not None,
+    return await _run_txt2img(
+        client,
+        params,
+        kind="txt2img",
+        on_progress=on_progress,
+        auto_region_loras=auto_region_loras,
+        on_stage=on_stage,
+        # `generate` resolved *this* checkpoint's profile and resolved the
+        # params against it; the region-LoRA pass re-reads that one profile
+        # (with its LoRA defaults), not the chat's whole profile list
+        profiles=[profile] if profile else None,
     )
-
-    await _upload_graph_inputs(client, params)
-    raw, _history = await _run_graph(client, prompt_graph, save_node_id, on_progress=on_progress)
-    raw = _tag_images(raw, params, kind="txt2img", graph=prompt_graph, batch=True)
-    images = _batch_images(raw, params)
-    if auto_region_loras:
-        images = await _apply_region_loras_to_all(
-            client, images, profiles=[profile] if profile else None, on_stage=on_stage
-        )
-    return images
 
 
 def _with_pose(
@@ -1928,23 +1959,17 @@ async def repeat(
     instead — "🦴 Pose strength…" re-running one image's batch to compare a
     setting on the same noise."""
     fresh_params = replace(full_params, seed=seed)
-    prompt_graph, save_node_id = build_txt2img(fresh_params)
-    logger.info(
-        "Repeating: checkpoint=%s cfg=%s steps=%s",
-        fresh_params.checkpoint,
-        fresh_params.cfg,
-        fresh_params.steps,
+    return await _run_txt2img(
+        client,
+        fresh_params,
+        kind="repeat",
+        on_progress=on_progress,
+        auto_region_loras=auto_region_loras,
+        on_stage=on_stage,
+        # `repeat` has no single resolved profile — the caller's full list
+        # is what `handlers.again_callback` keeps fresh in `bot_data`
+        profiles=profiles,
     )
-
-    await _upload_graph_inputs(client, fresh_params)
-    raw, _history = await _run_graph(client, prompt_graph, save_node_id, on_progress=on_progress)
-    raw = _tag_images(raw, fresh_params, kind="repeat", graph=prompt_graph, batch=True)
-    images = _batch_images(raw, fresh_params)
-    if auto_region_loras:
-        images = await _apply_region_loras_to_all(
-            client, images, profiles=profiles, on_stage=on_stage
-        )
-    return images
 
 
 # --- regional LoRAs -------------------------------------------------------------
