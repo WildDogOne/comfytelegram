@@ -3424,7 +3424,7 @@ async def test_process_one_inpaint_job_stores_a_redoable_row_and_attaches_redo_b
     )
 
     async def report_progress_then_finish(*args, on_progress, **kwargs):
-        await on_progress(JobProgress(prompt_id="p", node_id="3", value=5, max=20))
+        await on_progress(JobProgress(node_id="3", value=5, max=20))
         return refined
 
     with (

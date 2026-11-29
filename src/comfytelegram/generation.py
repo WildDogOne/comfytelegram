@@ -19,7 +19,7 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image, ImageFilter
 
-from comfytelegram.comfy_client import ComfyClient, ComfyUIError, JobProgress
+from comfytelegram.comfy_client import ComfyClient, ComfyUIError, JobProgress, job_failed_message
 from comfytelegram.lora_refs import resolve_detail_loras
 from comfytelegram.params_serde import serialize_generation_params
 from comfytelegram.png_metadata import build_metadata, embed_metadata, extract_seed
@@ -724,58 +724,100 @@ async def _run_graph(
     async with client.connect_events(client_id=client_id) as events:
         prompt_id = await client.queue_prompt(prompt_graph, client_id=client_id)
 
-        watcher = events.watch(prompt_id).__aiter__()
+        # The watcher runs as its own feeder task pumping into a queue.
+        # Awaiting `watcher.__anext__()` under `wait_for` directly (the old
+        # shape) cancels that await on every timeout, which throws a
+        # `CancelledError` into `JobEvents.watch` and kills the generator:
+        # after the first fallback-timeout's worth of socket silence
+        # (routine during a cold model load, big VAE encode or SDUpscale
+        # tile setup) the watcher was dead for the rest of the run, and a
+        # job that then failed with `completed: False` in `/history` hung
+        # here forever. `queue.get()` is cancellation-safe — timing out
+        # leaves the feeder (and the watcher) alive, so late progress and
+        # error events still arrive.
+        watcher_ended = object()
+        event_queue: asyncio.Queue[Any] = asyncio.Queue()
+
+        async def pump_events() -> None:
+            """Forward every `watch()` event (and its exceptions) to the
+            queue; `watcher_ended` marks the watcher's own return."""
+            try:
+                async for progress in events.watch(prompt_id):
+                    event_queue.put_nowait(progress)
+            except Exception as exc:  # noqa: BLE001 - re-raised in the loop
+                event_queue.put_nowait(exc)
+            event_queue.put_nowait(watcher_ended)
+
+        feeder = asyncio.create_task(pump_events())
         watcher_active = True
         completed = False
-        while not completed:
-            progress = None
-            if watcher_active:
-                try:
-                    progress = await asyncio.wait_for(
-                        watcher.__anext__(), timeout=_WS_EVENT_FALLBACK_SECONDS
-                    )
-                except StopAsyncIteration:
-                    watcher_active = False
-                except TimeoutError:
-                    pass
+        try:
+            while not completed:
+                progress = None
+                if watcher_active:
+                    try:
+                        item = await asyncio.wait_for(
+                            event_queue.get(), timeout=_WS_EVENT_FALLBACK_SECONDS
+                        )
+                    except TimeoutError:
+                        item = None
+                    if isinstance(item, Exception):
+                        # `watch()` raised (execution_error/execution_interrupted
+                        # → `ComfyUIError`, or a dead socket) — surface it like
+                        # the direct-await shape used to
+                        raise item
+                    if item is watcher_ended:
+                        watcher_active = False
+                    elif item is not None:
+                        progress = item
+                        if on_progress is not None:
+                            await on_progress(progress)
+                        if not progress.done:
+                            continue
                 else:
-                    if on_progress is not None:
-                        await on_progress(progress)
-                    if not progress.done:
-                        continue
-            else:
-                # Once the watcher stops being trustworthy (below), keep
-                # checking on the same cadence a lost event would use
-                # rather than hammering /history in a tight loop.
-                await asyncio.sleep(_WS_EVENT_FALLBACK_SECONDS)
+                    # Once the watcher stops being trustworthy (below), keep
+                    # checking on the same cadence a lost event would use
+                    # rather than hammering /history in a tight loop.
+                    await asyncio.sleep(_WS_EVENT_FALLBACK_SECONDS)
 
-            # /history is the sole source of truth for completion — a lost
-            # terminal event (watcher ran dry or timed out with nothing,
-            # the original reason for this fallback) and a *premature* one
-            # both need corroborating, not trusting outright. Verified
-            # against a live server: a job whose leading nodes were all
-            # `execution_cached` fired `executing{node: null}` on the
-            # websocket within milliseconds of being queued, roughly 90
-            # seconds before its actual (non-cached) work finished and
-            # `/history` agreed the job was complete — trusting that event
-            # alone reported a job that went on to succeed as failed.
-            history = await client.get_history(prompt_id)
-            completed = history is not None and bool(history.get("status", {}).get("completed"))
-            if progress is not None and progress.done and not completed:
-                # Confirmed premature: `JobEvents.watch` already returned
-                # after yielding this, so there's nothing left to await on
-                # it — fall back to polling /history like a lost event.
-                watcher_active = False
+                # /history is the sole source of truth for completion — a lost
+                # terminal event (watcher ran dry or timed out with nothing,
+                # the original reason for this fallback) and a *premature* one
+                # both need corroborating, not trusting outright. Verified
+                # against a live server: a job whose leading nodes were all
+                # `execution_cached` fired `executing{node: null}` on the
+                # websocket within milliseconds of being queued, roughly 90
+                # seconds before its actual (non-cached) work finished and
+                # `/history` agreed the job was complete — trusting that event
+                # alone reported a job that went on to succeed as failed.
+                history = await client.get_history(prompt_id)
+                status = history.get("status", {}) if history is not None else {}
+                if status.get("status_str") == "error":
+                    # A failed job doesn't have to carry `completed: True` —
+                    # waiting for completion before believing the error hangs
+                    # forever on a server that writes `completed: False` for
+                    # failures, so the error status is terminal on its own.
+                    raise ComfyUIError(job_failed_message(prompt_id, status))
+                completed = bool(status.get("completed"))
+                if progress is not None and progress.done and not completed:
+                    # Confirmed premature: `JobEvents.watch` already returned
+                    # after yielding this (the feeder sends `watcher_ended`
+                    # right behind it), so there's nothing left to await on
+                    # it — fall back to polling /history like a lost event.
+                    watcher_active = False
+        finally:
+            # The loop only exits with `completed` True (or raising); either
+            # way the feeder isn't needed anymore.
+            feeder.cancel()
 
     # The loop above only ever exits with `completed` True, which requires
     # `history` to be a real dict (see its assignment above) — there's no
     # "give up" path left; a job ComfyUI hasn't finished is worth waiting
     # for indefinitely rather than reporting a false failure (see the
     # comment above on the premature-terminal-event case this replaced).
+    # A failed job can't get here: the `status_str == "error"` check is
+    # terminal inside the loop, with or without `completed`.
     assert history is not None
-    status = history.get("status", {})
-    if status.get("status_str") == "error":
-        raise ComfyUIError(f"Job {prompt_id} failed: {status}")
 
     images = history.get("outputs", {}).get(save_node_id, {}).get("images", [])
     if not images:

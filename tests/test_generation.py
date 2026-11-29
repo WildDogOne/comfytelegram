@@ -199,7 +199,7 @@ class _StubComfyClient:
 
     class _Events:
         async def watch(self, prompt_id: str):
-            yield JobProgress(prompt_id=prompt_id, node_id=None, value=None, max=None, done=True)
+            yield JobProgress(node_id=None, value=None, max=None, done=True)
 
     async def get_history(self, prompt_id: str) -> dict:
         save_node_id = next(
@@ -909,7 +909,7 @@ async def test_run_graph_keeps_polling_past_a_premature_terminal_event(monkeypat
 
     class _PrematureDoneEvents:
         async def watch(self, prompt_id: str):
-            yield JobProgress(prompt_id=prompt_id, node_id=None, value=None, max=None, done=True)
+            yield JobProgress(node_id=None, value=None, max=None, done=True)
 
     class _StubPrematureDoneClient(_StubUploadingComfyClient):
         def __init__(self, output_bytes: bytes) -> None:
@@ -958,6 +958,92 @@ async def test_run_graph_still_raises_when_the_job_itself_errors():
 
     with pytest.raises(ComfyUIError, match="failed"):
         await post_process(client, "upscale", source, "source.png", params)
+
+
+@pytest.mark.asyncio
+async def test_run_graph_error_status_is_terminal_without_completed(monkeypatch):
+    """ComfyUI may record failed jobs with `completed: False` — an error
+    check that only runs after the loop's `completed` gate hangs forever on
+    that shape (and with the old timeout-cancels-the-watcher bug even a
+    `completed: True` error hung once the watcher had died). The
+    `status_str == "error"` status alone must end the wait."""
+    monkeypatch.setattr(generation, "_WS_EVENT_FALLBACK_SECONDS", 0.01)
+
+    class _StubErrorNoCompleteClient(_StubUploadingComfyClient):
+        async def get_history(self, prompt_id: str) -> dict | None:
+            return {"status": {"status_str": "error", "completed": False}}
+
+    source = _solid_png(10, 10, (255, 0, 0))
+    client = _StubErrorNoCompleteClient(source)
+    params = GenerationParams(
+        checkpoint="ckpt.safetensors", positive_prompt="a fox", negative_prompt=""
+    )
+
+    with pytest.raises(ComfyUIError, match="failed"):
+        await post_process(client, "upscale", source, "source.png", params)
+
+
+@pytest.mark.asyncio
+async def test_run_graph_watcher_survives_fallback_timeouts(monkeypatch):
+    """`asyncio.wait_for(watcher.__anext__(), ...)` cancels `__anext__` on
+    timeout, which used to throw a CancelledError into `JobEvents.watch`
+    and kill it — after the first fallback-timeout's worth of socket
+    silence (routine during a cold model load), every later progress event
+    was lost and `on_progress` went quiet for the rest of the run. With
+    the watcher behind a feeder task + queue, it must keep delivering
+    events after any number of polling fallbacks."""
+    monkeypatch.setattr(generation, "_WS_EVENT_FALLBACK_SECONDS", 0.01)
+
+    steps_seen: list[JobProgress] = []
+    forwarded: list[JobProgress] = []
+
+    class _SlowStartEvents:
+        async def watch(self, prompt_id: str):
+            # ~20 fallback timeouts of silence before the first event —
+            # the cold-model-load shape that killed the old in-place watcher
+            await asyncio.sleep(0.2)
+            step = JobProgress(node_id="3", value=1, max=10)
+            steps_seen.append(step)
+            yield step
+            yield JobProgress(node_id=None, value=None, max=None, done=True)
+
+    class _StubSlowStartClient(_StubUploadingComfyClient):
+        def __init__(self, output_bytes: bytes) -> None:
+            super().__init__(output_bytes)
+            self.history_calls = 0
+
+        @asynccontextmanager
+        async def connect_events(self, *, client_id: str):
+            self.connected_client_id = client_id
+            yield _SlowStartEvents()
+
+        async def get_history(self, prompt_id: str) -> dict | None:
+            self.history_calls += 1
+            # not complete until the terminal event arrived through the
+            # watcher (which only happens if it survived the fallback
+            # timeouts) — capped so a regression fails the assertions
+            # below instead of hanging the test
+            if (not forwarded or not forwarded[-1].done) and self.history_calls < 100:
+                return {"status": {"status_str": "running", "completed": False}}
+            return await super().get_history(prompt_id)
+
+    source = _solid_png(10, 10, (255, 0, 0))
+    client = _StubSlowStartClient(source)
+    params = GenerationParams(
+        checkpoint="ckpt.safetensors", positive_prompt="a fox", negative_prompt=""
+    )
+
+    async def on_progress(progress: JobProgress) -> None:
+        forwarded.append(progress)
+
+    result = await post_process(
+        client, "upscale", source, "source.png", params, on_progress=on_progress
+    )
+
+    assert steps_seen, "watcher died before its first event"
+    assert [p.value for p in forwarded if not p.done] == [1]
+    assert forwarded[-1].done
+    assert _pixels(result.data) == _pixels(source)
 
 
 @pytest.mark.asyncio

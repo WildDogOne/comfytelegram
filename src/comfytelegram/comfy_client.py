@@ -30,13 +30,22 @@ class NodeNotInstalledError(ComfyUIError):
     user "your ComfyUI is too old" can catch this one first."""
 
 
+def job_failed_message(prompt_id: str, detail: object) -> str:
+    """Shared message shape for every `ComfyUIError` reporting a queued job
+    that failed during execution — raised from the websocket event
+    (`JobEvents.watch`) and from the `/history` status
+    (`generation._run_graph`) alike, so the user sees the same shape no
+    matter which path noticed the failure."""
+    return f"ComfyUI job {prompt_id} failed: {detail}"
+
+
 @dataclass
 class JobProgress:
     """One event from `JobEvents.watch()`: either a step update
     (`node_id`/`value`/`max` set) or the terminal `done=True` event, which
-    carries no node/value info."""
+    carries no node/value info. Callers already know the `prompt_id` they
+    passed to `watch()`, so the event doesn't repeat it."""
 
-    prompt_id: str
     node_id: str | None
     value: int | None
     max: int | None
@@ -80,13 +89,6 @@ class ComfyClient:
         if self._session is None:
             raise RuntimeError("ComfyClient must be used as an async context manager")
         return self._session
-
-    async def get_object_info(self) -> dict[str, Any]:
-        """`GET /object_info` — every node type ComfyUI has registered,
-        keyed by class name, with each input's accepted values/types."""
-        async with self.session.get(f"{self.http_base}/object_info") as resp:
-            resp.raise_for_status()
-            return await resp.json()
 
     async def get_node_info(self, class_type: str) -> dict[str, Any]:
         """`GET /object_info/<class_type>` — one node type's info, unwrapped
@@ -146,10 +148,13 @@ class ComfyClient:
         rejects it (e.g. `required_input_missing`)."""
         payload = {"prompt": prompt, "client_id": client_id}
         async with self.session.post(f"{self.http_base}/prompt", json=payload) as resp:
-            data = await resp.json()
+            # check the status *before* touching the body: a reverse proxy
+            # in front of ComfyUI answers 502 with an HTML error page, and
+            # `resp.json()` would raise an aiohttp decode error instead of
+            # the ComfyUIError every caller already catches
             if resp.status != 200:
-                raise ComfyUIError(f"ComfyUI rejected prompt: {data}")
-            return data["prompt_id"]
+                raise ComfyUIError(f"ComfyUI rejected prompt: {await resp.text()}")
+            return (await resp.json())["prompt_id"]
 
     async def get_history(self, prompt_id: str) -> dict[str, Any] | None:
         """`GET /history/<prompt_id>` — that job's status/outputs, or None
@@ -233,7 +238,9 @@ class JobEvents:
 
         The final yielded event has done=True. The websocket stream itself
         doesn't carry output file references — follow up with
-        `get_history(prompt_id)` for those.
+        `get_history(prompt_id)` for those. An `execution_error` or
+        `execution_interrupted` for this prompt raises `ComfyUIError`
+        instead of ending the stream — both mean the job will never finish.
         """
         async for msg in self._ws:
             if msg.type != aiohttp.WSMsgType.TEXT:
@@ -244,7 +251,6 @@ class JobEvents:
 
             if etype == "progress" and data.get("prompt_id") == prompt_id:
                 yield JobProgress(
-                    prompt_id=prompt_id,
                     node_id=data.get("node"),
                     value=data.get("value"),
                     max=data.get("max"),
@@ -255,12 +261,16 @@ class JobEvents:
                 and data.get("node") is None
             ):
                 # node becomes None once the whole prompt has finished executing
-                yield JobProgress(
-                    prompt_id=prompt_id, node_id=None, value=None, max=None, done=True
-                )
+                yield JobProgress(node_id=None, value=None, max=None, done=True)
                 return
             elif etype == "execution_error" and data.get("prompt_id") == prompt_id:
-                raise ComfyUIError(f"Execution error: {data}")
+                raise ComfyUIError(job_failed_message(prompt_id, data))
+            elif etype == "execution_interrupted" and data.get("prompt_id") == prompt_id:
+                # a cancelled job never completes — waiting for the terminal
+                # `executing{node: null}` event (or for `completed` in
+                # /history, which ComfyUI may not write for interrupted
+                # jobs) would hang the caller forever
+                raise ComfyUIError(job_failed_message(prompt_id, "interrupted"))
 
 
 def _enum_choices(node_info: dict[str, Any], input_name: str) -> list[str]:
