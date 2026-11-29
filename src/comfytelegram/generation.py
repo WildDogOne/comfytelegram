@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import math
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -59,6 +60,7 @@ from comfytelegram.workflows import (
     kontext_resolution,
     pose_image_filename,
     region_mask_filename,
+    sticker_outline_opening,
 )
 
 logger = logging.getLogger(__name__)
@@ -1966,24 +1968,147 @@ async def remove_background(
     return GeneratedImage(data=data, filename=filename, full_params=full_params)
 
 
-def _pad_transparent(png: bytes, pad_px: int) -> bytes:
-    """Grow a transparent PNG's canvas by `pad_px` on every side (the new
-    margin is transparent). The outline pass needs it: `GrowMask` cannot
-    grow past the canvas edge, so a subject that touches an edge (a
-    portrait cropped at the bottom) would come back with no border along
-    that edge and a flat-cut border next to it. The padding is done here
-    rather than in the graph because there is no mask-padding node — and
-    it also means the outline never clips, whatever its width.
+#: Alpha level `_outline_padding` boxes the subject at: core `ThresholdMask`
+#: compares `mask > value`, so the 0.5 `build_sticker_outline` puts on the
+#: subject before growing keeps exactly alpha >= 128 — and the soft cutout
+#: fringe below that level never grows, so it never asks for canvas.
+_OUTLINE_GROWTH_ALPHA = 128
+
+
+def _nearest_ratio_fit(min_w: int, min_h: int, width: int, height: int) -> tuple[int, int]:
+    """The smaller `min_w x min_h` canvas whose ratio is the source's to within
+    rounding — one axis derived off the other's minimum by integer
+    round-half-up, both orders tried. Only reached when the exact same-ratio
+    enlargement is absurd (see `_outline_padding`): it buys a ratio a fraction
+    of a percent off instead of several times the pixels. One of the two orders
+    always fits, since whichever axis grew proportionally more derives the
+    other past its own minimum."""
+    h_first = ((min_h * width + height // 2) // height, min_h)
+    w_first = (min_w, (min_w * height + width // 2) // width)
+    return min(
+        (fit for fit in (h_first, w_first) if fit[0] >= min_w and fit[1] >= min_h),
+        key=lambda fit: fit[0] * fit[1],
+    )
+
+
+def _outline_padding(source: Image.Image, outline_px: int) -> tuple[int, int, int, int]:
+    """The transparent margin the outline pass needs, per edge (left, top,
+    right, bottom) — always growing the canvas at the source's exact aspect
+    ratio. `source` is the decoded RGBA image.
+
+    `GrowMask` cannot grow past the canvas, so an edge needs room only when the
+    subject comes within `outline_px` of it, and then exactly that shortfall —
+    a portrait cropped at the bottom needs the full width there, a subject
+    floating in the middle needs nothing anywhere. Padding all four sides
+    unconditionally (what this did first) grows the canvas by dead transparent
+    border on edges that were fine, which "🔲 Crop" then has to undo.
+
+    On top of the geometric shortfall goes `sticker_outline_opening`'s
+    `kernel_size // 2`, i.e. 1.5σ of the graph's disk opening — a safety band
+    rather than a hard necessity. The opening can only remove area, so the
+    finished border never reaches past the grown edge, and the blur does not
+    read zeros past the canvas edge; but the graph's own calibration
+    puts its level sets ~1σ off the edge it works on (erode at 0.84, regrow at
+    0.16), so with the bare shortfall the finished border ends flush with the
+    canvas boundary, where one rounding in `GrowMask`'s diamond growth or in
+    that 0.16 threshold loses the outer row of the border — the defect the
+    padding exists to prevent. 1.5σ over-estimates that ~1σ reach by at most
+    3px.
+
+    The aspect ratio then drags the rest along, and deliberately so: a canvas
+    grown on one axis only hands every later pass — the sticker square, and
+    `crop_transparent_margins` locking onto the ratio it is given most of all —
+    a framing that was never asked for. So the growth is the smallest
+    enlargement of the source's own ratio (its reduced pair `unit_w × unit_h`,
+    scaled by one common factor) that still covers both axes' shortfalls, and
+    the room that drags along is split across that axis' two edges. A 4096²
+    frame whose subject is 70px short at the bottom becomes 4166², with 35px
+    gained left and right — never 4096×4166.
+
+    The one exception is a source whose two sides share no divisor (an
+    arbitrary uploaded PNG, not a ComfyUI bucket): there the exact-ratio step
+    is the whole image, so a 1px shortfall would double both axes and
+    quadruple what `GrowMask` has to dilate, and `_nearest_ratio_fit` takes a
+    canvas a fraction of a percent off the ratio instead.
+
+    A source with no pixel at the growth alpha gets no padding at all: nothing
+    grows there, so there is nothing to make room for."""
+    bbox = (
+        source.getchannel("A")
+        .point([0] * _OUTLINE_GROWTH_ALPHA + [255] * (256 - _OUTLINE_GROWTH_ALPHA))
+        .getbbox()
+    )
+    if bbox is None:
+        return 0, 0, 0, 0
+    _, kernel = sticker_outline_opening(outline_px)
+    need = outline_px + kernel // 2
+    width, height = source.size
+    left, top, right, bottom = bbox
+    short = (
+        max(0, need - left),
+        max(0, need - top),
+        max(0, need - (width - right)),
+        max(0, need - (height - bottom)),
+    )
+    if not any(short):
+        return 0, 0, 0, 0
+    min_w, min_h = width + short[0] + short[2], height + short[1] + short[3]
+    unit = math.gcd(width, height)
+    unit_w, unit_h = width // unit, height // unit
+    # ceiling division, integer rather than float: a pixel count this large
+    # must not round through a float
+    units = max(-(-min_w // unit_w), -(-min_h // unit_h))
+    target_w, target_h = units * unit_w, units * unit_h
+    if 2 * target_w * target_h > 3 * width * height:
+        # `unit` is 1 whenever the source's two sides are coprime — an
+        # arbitrary uploaded RGBA edit rather than a ComfyUI bucket — and then
+        # the exact-ratio step is the whole image: a 1px shortfall would double
+        # both axes and quadruple the canvas, which this pass pays for in
+        # `GrowMask` dilation over every pixel. Trade a fraction of a percent
+        # of ratio for not doing that; the exact lock still applies to every
+        # normal (multiples-of-8) source.
+        target_w, target_h = _nearest_ratio_fit(min_w, min_h, width, height)
+    extra_x = target_w - width - short[0] - short[2]
+    extra_y = target_h - height - short[1] - short[3]
+    return (
+        short[0] + extra_x // 2,
+        short[1] + extra_y // 2,
+        short[2] + extra_x - extra_x // 2,
+        short[3] + extra_y - extra_y // 2,
+    )
+
+
+def _pad_for_outline(png: bytes, outline_px: int) -> tuple[bytes, tuple[int, int, int, int]]:
+    """`_outline_padding` applied through `_pad_transparent`, over one decode
+    (a 4096px RGBA PNG is a third of a second of zlib each way) and kept
+    together so the margin the caller logs is the margin that was applied."""
+    with Image.open(io.BytesIO(png)) as im:
+        source = im.convert("RGBA")
+        padding = _outline_padding(source, outline_px)
+        return _pad_transparent(source, padding), padding
+
+
+def _pad_transparent(source: Image.Image, padding: tuple[int, int, int, int]) -> bytes:
+    """Grow a transparent RGBA image's canvas by `padding` — (left, top, right,
+    bottom), each edge its own amount (the new margin is transparent). The
+    outline pass needs it: `GrowMask`
+    cannot grow past the canvas edge, so a subject that touches an edge (a
+    portrait cropped at the bottom) would come back with no border along that
+    edge and a flat-cut border next to it. The padding is done here rather
+    than in the graph because there is no mask-padding node — and, at whatever
+    width `_outline_padding` sizes it to, it keeps the finished border off the
+    canvas boundary entirely.
     Mask-less `paste` deliberately: pasting with the image as its own mask
     blends *through* the alpha for RGB and alpha alike, which premultiplies
     the colour and squares the alpha (the sticker halo bug, see
     `handlers._to_telegram_sticker`)."""
-    with Image.open(io.BytesIO(png)) as im:
-        source = im.convert("RGBA")
-        canvas = Image.new(
-            "RGBA", (source.width + 2 * pad_px, source.height + 2 * pad_px), (0, 0, 0, 0)
-        )
-        canvas.paste(source, (pad_px, pad_px))
+    left, top, right, bottom = padding
+    canvas = Image.new(
+        "RGBA",
+        (source.width + left + right, source.height + top + bottom),
+        (0, 0, 0, 0),
+    )
+    canvas.paste(source, (left, top))
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
     return buf.getvalue()
@@ -2003,19 +2128,27 @@ async def add_sticker_outline(
     source's own alpha, no segmentation model, so `source_image` needs one:
     the handlers check before offering the button (`_has_alpha`). Same
     carry-forward rules as `remove_background`.
-    The source is uploaded with `outline_px` of transparent margin on every
-    side (see `_pad_transparent`), so the border has somewhere to grow at
-    the image edges — the result canvas is therefore the source plus twice
-    that margin, which is also what a die-cut sticker wants."""
-    upload = await client.upload_image(
+    The source is uploaded with transparent margin only where the border would
+    otherwise be clipped, and always at the source's own aspect ratio (see
+    `_outline_padding`): an edge with slack keeps it, and an edge that needs
+    room drags its own axis — and, to hold the ratio, the other axis with it —
+    by the smallest amount that fits."""
+    padded, padding = await asyncio.to_thread(
         # PNG decode + re-encode of a 4x upscale is a second of zlib, and
         # every handler shares one event-loop thread — same reason
         # `_to_telegram_sticker` goes through `to_thread`
-        await asyncio.to_thread(_pad_transparent, source_image, outline_px),
-        filename=f"sticker_{source_filename}",
+        _pad_for_outline,
+        source_image,
+        outline_px,
     )
+    upload = await client.upload_image(padded, filename=f"sticker_{source_filename}")
     prompt_graph, save_node_id = build_sticker_outline(upload["name"], outline_px)
-    logger.info("Submitting sticker outline on %s (outline %dpx)", upload["name"], outline_px)
+    logger.info(
+        "Submitting sticker outline on %s (outline %dpx, canvas padding %s)",
+        upload["name"],
+        outline_px,
+        padding,
+    )
     raw, _history = await _run_graph(client, prompt_graph, save_node_id, on_progress=on_progress)
     data, filename = _tag_images(raw, full_params, kind="outline", graph=prompt_graph)[0]
     return GeneratedImage(data=data, filename=filename, full_params=full_params)

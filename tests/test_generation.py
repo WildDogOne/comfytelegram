@@ -22,7 +22,12 @@ from comfytelegram.generation import (
 )
 from comfytelegram.png_metadata import extract_metadata
 from comfytelegram.profiles import ModelProfile, ProfileDefaults
-from comfytelegram.workflows import DrawnMaskFixParams, GenerationParams, LoraSpec
+from comfytelegram.workflows import (
+    DrawnMaskFixParams,
+    GenerationParams,
+    LoraSpec,
+    sticker_outline_opening,
+)
 
 
 def _solid_png(width: int, height: int, color: tuple[int, int, int]) -> bytes:
@@ -2207,19 +2212,21 @@ async def test_post_process_fix_drawn_falls_back_to_generation_prefixes():
 
 
 @pytest.mark.asyncio
-async def test_add_sticker_outline_uploads_a_padded_canvas_and_keeps_alpha_exact():
-    """`GrowMask` cannot grow past the canvas, so the outline pass uploads
-    the source with `outline_px` of transparent margin: a subject cropped
-    at an image edge gets a real border there instead of a flat cut, and
-    the outline can never clip. The paste must stay mask-less — pasting
-    through the alpha would premultiply the RGB and square the alpha (the
-    sticker halo bug)."""
+async def test_add_sticker_outline_pads_only_the_edges_the_outline_needs():
+    """`GrowMask` cannot grow past the canvas, so the outline pass uploads the
+    source with transparent margin — but only on the edges the grown border
+    would be clipped by, plus the room the source's own aspect ratio drags
+    along. The paste must stay mask-less — pasting through the alpha would
+    premultiply the RGB and square the alpha (the sticker halo bug)."""
+    canvas = Image.new("RGBA", (200, 120), (0, 0, 0, 0))
+    # touches the left and bottom edges; 20px of canvas left above it, 140 right
+    canvas.paste(Image.new("RGBA", (60, 100), (200, 120, 40, 128)), (0, 20))
     buf = io.BytesIO()
-    Image.new("RGBA", (200, 120), (200, 120, 40, 128)).save(buf, format="PNG")
+    canvas.save(buf, format="PNG")
     source = buf.getvalue()
 
     out = io.BytesIO()
-    Image.new("RGBA", (220, 140), (255, 255, 255, 255)).save(out, format="PNG")
+    Image.new("RGBA", (225, 135), (255, 255, 255, 255)).save(out, format="PNG")
     client = _StubUploadingComfyClient(out.getvalue())
     uploaded: list[bytes] = []
     original_upload = client.upload_image
@@ -2237,13 +2244,84 @@ async def test_add_sticker_outline_uploads_a_padded_canvas_and_keeps_alpha_exact
 
     (sent,) = uploaded
     padded = Image.open(io.BytesIO(sent))
-    assert padded.size == (220, 140)  # 200x120 + 10px margin on each side
-    assert padded.getpixel((0, 0)) == (0, 0, 0, 0)  # the margin is transparent
-    assert padded.getpixel((110, 60)) == (200, 120, 40, 128)  # not (100,60,20,64)
+    # the subject's bbox is (0, 20, 60, 120): only left and bottom are short of
+    # the growth room (13 = 10px of border + 3px of opening slack), and the
+    # canvas then grows top and right too to hold the 5:3 ratio at 225x135
+    assert generation._outline_padding(Image.open(io.BytesIO(source)), 10) == (19, 1, 6, 14)
+    assert padded.size == (225, 135)
+    assert padded.getbbox() == (19, 21, 79, 121)
+    assert padded.getpixel((18, 71)) == (0, 0, 0, 0)  # the new margin is transparent
+    assert padded.getpixel((49, 71)) == (200, 120, 40, 128)  # not (100,60,20,64)
     load = next(n for n in client.queued_graph.values() if n["class_type"] == "LoadImage")
     assert load["inputs"]["image"] == "sticker_source.png"
     assert result.full_params is params
     assert extract_metadata(result.data)["kind"] == "outline"
+
+
+def test_outline_padding_keeps_the_openings_safety_band():
+    """The margin on a clipped edge is the geometric shortfall *plus* the graph
+    opening's safety band — `sticker_outline_opening`'s `kernel_size // 2` — so
+    the finished border doesn't end flush with the canvas boundary, where a
+    rounding in the growth or in the 0.16 threshold would drop its outer row.
+    Pinned to absolute numbers as well as to the helper, so neither one can
+    drift silently. A subject with room everywhere, and a source with no pixel
+    at the growth alpha (which grows no outline at all), both get nothing."""
+    edge_to_edge = Image.new("RGBA", (40, 40), (200, 120, 40, 255))  # spans the canvas
+    for outline_px, margin in ((4, 3), (16, 3), (128, 9)):
+        _, kernel = sticker_outline_opening(outline_px)
+        assert kernel // 2 == margin
+        need = outline_px + margin
+        assert generation._outline_padding(edge_to_edge, outline_px) == (need, need, need, need)
+
+    roomy = Image.new("RGBA", (100, 100), (0, 0, 0, 0))
+    roomy.paste(Image.new("RGBA", (40, 40), (200, 120, 40, 255)), (30, 30))
+    assert generation._outline_padding(roomy, 16) == (0, 0, 0, 0)
+
+    empty = Image.new("RGBA", (40, 40), (0, 0, 0, 0))
+    assert generation._outline_padding(empty, 4) == (0, 0, 0, 0)
+
+
+def test_outline_padding_grows_the_canvas_at_the_sources_ratio():
+    """The framing is not negotiable: growing one axis only leaves the sticker
+    square and `crop_transparent_margins` (which locks onto the ratio it is
+    handed) with a framing nobody asked for — a live 4096×4166 outline was the
+    report. So the growth is the smallest enlargement of the source's own
+    reduced ratio that covers both axes' shortfalls, and the room that drags
+    along is split across that axis' edges."""
+    square = Image.new("RGBA", (4096, 4096), (0, 0, 0, 0))
+    square.paste(Image.new("RGBA", (1900, 3796), (200, 120, 40, 255)), (1100, 300))
+    # Medium (0.015 of the shorter side) on a 4096px side = 61px of border,
+    # +9px of opening slack: only the bottom edge is short, by 70px
+    left, top, right, bottom = generation._outline_padding(square, 61)
+    assert (left, top, right, bottom) == (35, 0, 35, 70)
+    assert (4096 + left + right, 4096 + top + bottom) == (4166, 4166)
+
+    # a non-square bucket: 1216x832, subject flush at the bottom, 16px short.
+    # gcd 32 -> the reduced pair is 38x26, so the canvas moves in 38x26 steps:
+    # 32 steps is the source itself, 33 (1254x858) is the first that fits
+    wide = Image.new("RGBA", (1216, 832), (0, 0, 0, 0))
+    wide.paste(Image.new("RGBA", (600, 732), (200, 120, 40, 255)), (300, 100))
+    left, top, right, bottom = generation._outline_padding(wide, 13)
+    new_w, new_h = 1216 + left + right, 832 + top + bottom
+    assert (new_w, new_h) == (1254, 858)
+    assert (new_w // 38, new_h // 26) == (33, 33)
+    assert new_w * 832 == new_h * 1216  # the exact same ratio, not a close one
+
+
+def test_outline_padding_does_not_quadruple_a_coprime_canvas():
+    """ComfyUI's buckets are multiples of 8, so their reduced ratio pair is
+    small and the exact-ratio lock costs a handful of px. An arbitrary
+    uploaded RGBA edit can be coprime (1000x999), where the exact-ratio step is
+    the whole image: a 7px shortfall would double both axes and quadruple what
+    `GrowMask` has to dilate. The guard takes a canvas a fraction of a percent
+    off the ratio instead of paying four times the pixels for exactness."""
+    frame = Image.new("RGBA", (1000, 999), (0, 0, 0, 0))
+    frame.paste(Image.new("RGBA", (700, 999), (200, 120, 40, 255)), (150, 0))
+    padding = generation._outline_padding(frame, 4)  # 4px of border + 3px of band
+    assert padding == (7, 7, 7, 7)
+    new_w, new_h = 1000 + padding[0] + padding[2], 999 + padding[1] + padding[3]
+    assert (new_w, new_h) == (1014, 1013)  # not 2000x1998
+    assert abs(new_w / new_h - 1000 / 999) / (1000 / 999) < 5e-5
 
 
 @pytest.mark.asyncio

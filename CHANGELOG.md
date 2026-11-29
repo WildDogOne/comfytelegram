@@ -286,6 +286,21 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   button, so a search shows that many *different* tags rather than that many
   rows.
 
+- **⭕ Outline pads only where it must**: the outline pass used to grow the
+  canvas by `outline_px` of transparent margin on all four sides, so every
+  outlined sticker carried a fresh band of dead border on the edges that
+  already had room. It now boxes the subject off its own alpha and pads only
+  the edges the grown border would be clipped by, and only by that shortfall —
+  plus a small safety band (1.5× the opening blur the outline graph itself
+  uses) so the finished border doesn't end exactly on the canvas boundary. A
+  subject floating inside the frame keeps the frame it had. The canvas always
+  keeps the source's exact aspect ratio: a clipped edge drags its own axis
+  and, to hold the ratio, the other axis too, by the smallest amount that
+  fits — a 4096² frame that is 70px short at the bottom becomes 4166², never
+  4096×4166. (An uploaded PNG whose sides share no divisor gets the nearest
+  ratio instead of the exact one, since the exact step there is the whole
+  image and would quadruple the canvas.)
+
 ### Fixed
 
 - Finished images no longer vanish when Telegram has a bad minute: every

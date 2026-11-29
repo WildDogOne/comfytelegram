@@ -28,6 +28,7 @@ from comfytelegram.workflows.builder import (
     kontext_resolution,
     pose_image_filename,
     region_mask_filename,
+    sticker_outline_opening,
 )
 
 __all__ = [
@@ -60,4 +61,5 @@ __all__ = [
     "kontext_resolution",
     "pose_image_filename",
     "region_mask_filename",
+    "sticker_outline_opening",
 ]

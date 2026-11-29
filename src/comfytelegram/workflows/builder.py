@@ -1480,6 +1480,18 @@ def build_bg_removal(
     return g.as_prompt(), save
 
 
+def sticker_outline_opening(outline_px: int) -> tuple[int, int]:
+    """`(sigma, kernel_size)` of the small disk opening `build_sticker_outline`
+    applies to the grown silhouette — kept as its own function because
+    `generation._outline_padding` needs the same numbers: that opening's level
+    sets sit ~1σ off the edge they work on, so the canvas has to reach a little
+    past the grown edge (`kernel_size // 2`) for the finished border not to end
+    flush with the canvas boundary. Shared rather than duplicated so the two
+    cannot drift apart."""
+    sigma = max(2, min(6, round(outline_px / 8)))
+    return sigma, min(100, 3 * sigma | 1)
+
+
 def build_sticker_outline(
     source_filename: str,
     outline_px: int,
@@ -1508,11 +1520,13 @@ def build_sticker_outline(
     `outline_px` is the white border's width in source-image pixels
     (`GrowMask`'s `expand`); the handlers scale it off the image's
     shorter side and cap it for cost. `generation.add_sticker_outline`
-    uploads the source with `outline_px` of transparent margin around it,
-    which this graph needs: `GrowMask` cannot grow past the canvas, so
-    without padding a subject touching an image edge (a portrait cropped
-    at the bottom) would come back with no border along that edge and a
-    flat-cut border next to it.
+    uploads the source with a transparent margin on the edges where this
+    graph would otherwise clip and none on the edges where it wouldn't:
+    `GrowMask` cannot grow past the canvas, so a subject touching an image
+    edge (a portrait cropped at the bottom) needs room there, while an edge
+    already holding `outline_px` plus the opening's safety band needs nothing
+    — padding all four sides unconditionally just grows the canvas by dead
+    transparent border. See `generation._outline_padding`.
 
     Shape: Photoshop's outer glow at 100% spread — a hard threshold on
     the alpha first (the border traces the subject's crisp 50%-alpha
@@ -1560,8 +1574,7 @@ def build_sticker_outline(
     # (2..6px): a 20° spike loses ~5σ_o of tip, a 90° corner ~1.5σ_o px.
     # Blur strictly before each threshold; both thresholds binary, so
     # the outline edge stays a hard die-cut.
-    sigma_o = max(2, min(6, round(outline_px / 8)))
-    kernel = min(100, 3 * sigma_o | 1)
+    sigma_o, kernel = sticker_outline_opening(outline_px)
     softened = g.add(
         "ImpactGaussianBlurMask",
         {"mask": [outline_mask, 0], "kernel_size": kernel, "sigma": float(sigma_o)},
