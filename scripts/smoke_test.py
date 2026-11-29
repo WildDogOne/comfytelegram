@@ -42,11 +42,15 @@ async def main() -> None:
 
     profiles = load_profiles(PROJECT_ROOT / "model_profiles")
     profile = resolve_profile(args.checkpoint, profiles)
-    print(f"Resolved profile: {profile.display_name if profile else '(none — using generic defaults)'}")
+    print(
+        f"Resolved profile: {profile.display_name if profile else '(none — using generic defaults)'}"
+    )
 
     params = resolve_generation_params(args.checkpoint, args.prompt, profile)
-    print(f"cfg={params.cfg} steps={params.steps} sampler={params.sampler_name} "
-          f"scheduler={params.scheduler} clip_skip={params.clip_skip}")
+    print(
+        f"cfg={params.cfg} steps={params.steps} sampler={params.sampler_name} "
+        f"scheduler={params.scheduler} clip_skip={params.clip_skip}"
+    )
     print(f"positive: {params.positive_prompt}")
     print(f"negative: {params.negative_prompt}")
 
@@ -85,7 +89,9 @@ async def main() -> None:
         save_output = outputs.get(save_node_id, {})
         images = save_output.get("images", [])
         if not images:
-            print(f"ERROR: no images in outputs for save node {save_node_id}. Full outputs: {outputs}")
+            print(
+                f"ERROR: no images in outputs for save node {save_node_id}. Full outputs: {outputs}"
+            )
             return
 
         out_dir = Path(args.out_dir)

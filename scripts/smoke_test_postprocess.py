@@ -32,7 +32,9 @@ from comfytelegram.workflows import (
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-async def run_stage(client: ComfyClient, name: str, prompt_graph: dict, save_node_id: str, out_dir: Path) -> None:
+async def run_stage(
+    client: ComfyClient, name: str, prompt_graph: dict, save_node_id: str, out_dir: Path
+) -> None:
     t0 = time.monotonic()
     client_id = f"smoke-{name}"
     async with client.connect_events(client_id=client_id) as events:
@@ -86,7 +88,9 @@ async def main() -> None:
         checkpoint=args.checkpoint,
         positive_prompt=args.prompt,
         negative_prompt=args.negative or (profile.negative_prompt_prefix if profile else ""),
-        clip_skip=(profile.defaults.clip_skip if profile and profile.defaults.clip_skip is not None else -1),
+        clip_skip=(
+            profile.defaults.clip_skip if profile and profile.defaults.clip_skip is not None else -1
+        ),
     )
 
     http_base = f"http://{args.host}:{args.port}"
