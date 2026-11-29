@@ -3418,7 +3418,9 @@ async def character_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     raw = (message.text or "").split(maxsplit=1)
     rest = raw[1] if len(raw) > 1 else ""
 
-    if rest.startswith("save"):
+    # word-boundary match, like `/fav`: "/character savehouse x | y" saves
+    # a character called "house" under a prefix match — it must show help
+    if rest.split(maxsplit=1)[:1] == ["save"]:
         body = rest[len("save") :].strip()
         parts = [p.strip() for p in body.split("|")]
         if len(parts) < 2 or not parts[0] or not parts[1]:
@@ -3438,7 +3440,7 @@ async def character_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await message.reply_text(f"Saved character '{name}'. Activate it with /characters.")
         return
 
-    if rest.startswith("delete"):
+    if rest.split(maxsplit=1)[:1] == ["delete"]:
         name = rest[len("delete") :].strip()
         if not name:
             await message.reply_text("Usage: /character delete <name>")

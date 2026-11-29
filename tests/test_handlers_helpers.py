@@ -21,6 +21,7 @@ from comfytelegram.handlers import (
     ANALYZE_PROMPT_CALLBACK_KIND,
     BACK_CALLBACK_KIND,
     BG_REMOVE_CALLBACK_KIND,
+    CHARACTER_HELP,
     COPY_POSE_CALLBACK_KIND,
     CROP_CALLBACK_KIND,
     DETAIL_PROMPT_CALLBACK_KIND,
@@ -87,6 +88,7 @@ from comfytelegram.handlers import (
     _TagMatch,
     _upscale_confirm_keyboard,
     _upscale_mode_keyboard,
+    character_command,
     hand_point_callback,
     hand_point_density_callback,
     model_callback,
@@ -537,6 +539,48 @@ def test_characters_keyboard_includes_a_rename_button_per_character():
     callback_data = [b.callback_data for row in keyboard.inline_keyboard for b in row]
     assert "char:rename:fox" in callback_data
     assert "char:rename:wolf" in callback_data
+
+
+def _character_command_update(text: str) -> MagicMock:
+    update = MagicMock()
+    update.effective_user.id = 7
+    update.effective_chat.id = 42
+    update.effective_message.text = text
+    update.effective_message.reply_text = AsyncMock()
+    return update
+
+
+def _character_command_context(storage) -> MagicMock:
+    context = MagicMock()
+    context.bot_data = {"settings": _settings(), "storage": storage}
+    return context
+
+
+@pytest.mark.asyncio
+async def test_character_subcommands_match_on_word_boundaries():
+    """ "/character savehouse x | y" must not save a character called
+    "house" — the subcommand only counts as its own word (same pattern as
+    `/fav`)."""
+    for text in ("/character savehouse x | y", "/character deletehouse"):
+        update = _character_command_update(text)
+        storage = MagicMock()
+        await character_command(update, _character_command_context(storage))
+        storage.save_character.assert_not_called()
+        storage.delete_character.assert_not_called()
+        assert update.effective_message.reply_text.await_args.args[0] == CHARACTER_HELP
+
+
+@pytest.mark.asyncio
+async def test_character_save_and_delete_subcommands():
+    update = _character_command_update("/character save fox | a fox | pointy ears")
+    storage = MagicMock()
+    await character_command(update, _character_command_context(storage))
+    storage.save_character.assert_called_once_with(42, "fox", "a fox", "pointy ears")
+
+    update = _character_command_update("/character delete fox")
+    storage.get_character.return_value = {"name": "fox"}
+    await character_command(update, _character_command_context(storage))
+    storage.delete_character.assert_called_once_with(42, "fox")
 
 
 @pytest.mark.asyncio
