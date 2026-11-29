@@ -1725,37 +1725,73 @@ async def kontext_edit(
 
     if mask_png is not None:
         crop, crop_box, size = await asyncio.to_thread(_crop_for_kontext, source_image, mask_png)
-        upload = await client.upload_image(crop, filename=f"kontext_{source_filename}")
-        prompt_graph, save_node_id = build_kontext_edit(
-            upload["name"], instruction, size, files, params
+        raw, prompt_graph = await _kontext_submit(
+            client,
+            crop,
+            source_filename,
+            instruction,
+            size,
+            files,
+            params,
+            on_progress=on_progress,
+            crop_box=crop_box,
         )
+        edited_crop, raw_filename = raw[0]
+        stitched = await asyncio.to_thread(
+            _kontext_stitch, source_image, edited_crop, mask_png, crop_box
+        )
+        raw = [(stitched, raw_filename)]
+
+    else:
+        scaled, size = await asyncio.to_thread(_scale_for_kontext, source_image)
+        raw, prompt_graph = await _kontext_submit(
+            client,
+            scaled,
+            source_filename,
+            instruction,
+            size,
+            files,
+            params,
+            on_progress=on_progress,
+        )
+
+    data, filename = _tag_images(raw, full_params, kind="kontext", graph=prompt_graph)[0]
+    return GeneratedImage(data=data, filename=filename, full_params=full_params)
+
+
+async def _kontext_submit(
+    client: ComfyClient,
+    image: bytes,
+    source_filename: str,
+    instruction: str,
+    size: tuple[int, int],
+    files: KontextModelFiles,
+    params: KontextParams,
+    *,
+    on_progress: ProgressCallback | None = None,
+    crop_box: tuple[int, int, int, int] | None = None,
+) -> tuple[list[tuple[bytes, str]], dict[str, Any]]:
+    """The shared upload→build→log→run half of both `kontext_edit` paths:
+    `image` is the picture to upload (already scaled to the whole-image
+    bucket, or the mask's padded crop) and `size` its target dimensions;
+    `crop_box` only labels the log line on the painted path. Returns the
+    raw outputs plus the graph they came from, for the caller's
+    stitch/tag/wrap step."""
+    upload = await client.upload_image(image, filename=f"kontext_{source_filename}")
+    prompt_graph, save_node_id = build_kontext_edit(
+        upload["name"], instruction, size, files, params
+    )
+    if crop_box is not None:
         logger.info(
             "Submitting painted Kontext edit on %s at %dx%d (crop box %s)",
             upload["name"],
             *size,
             crop_box,
         )
-        raw, _history = await _run_graph(
-            client, prompt_graph, save_node_id, on_progress=on_progress
-        )
-        edited_crop, raw_filename = raw[0]
-        stitched = await asyncio.to_thread(
-            _kontext_stitch, source_image, edited_crop, mask_png, crop_box
-        )
-        data, filename = _tag_images(
-            [(stitched, raw_filename)], full_params, kind="kontext", graph=prompt_graph
-        )[0]
-        return GeneratedImage(data=data, filename=filename, full_params=full_params)
-
-    scaled, size = await asyncio.to_thread(_scale_for_kontext, source_image)
-    upload = await client.upload_image(scaled, filename=f"kontext_{source_filename}")
-    prompt_graph, save_node_id = build_kontext_edit(
-        upload["name"], instruction, size, files, params
-    )
-    logger.info("Submitting Kontext edit on %s at %dx%d", upload["name"], *size)
+    else:
+        logger.info("Submitting Kontext edit on %s at %dx%d", upload["name"], *size)
     raw, _history = await _run_graph(client, prompt_graph, save_node_id, on_progress=on_progress)
-    data, filename = _tag_images(raw, full_params, kind="kontext", graph=prompt_graph)[0]
-    return GeneratedImage(data=data, filename=filename, full_params=full_params)
+    return raw, prompt_graph
 
 
 async def remove_background(
