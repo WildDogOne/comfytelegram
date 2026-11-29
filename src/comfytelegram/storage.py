@@ -871,13 +871,15 @@ class Storage:
         no `Message` to reply to (it isn't handling an update), so this is
         what lets it still send the eventual result into the right topic
         instead of the chat's General one; see `handlers.py`'s
-        `_process_one_inpaint_job`. `kind` ("hand" or "fix") is what the
-        drawn mask is for — the relay itself is generic and doesn't care,
-        but the poller needs it once the mask comes back to know whether to
-        run `post_process(kind="hand_drawn")` or `kind="fix_drawn")` and
-        which status label/redo button to use. Defaults to "hand" so a row
-        written before this field existed still resolves to its original
-        behavior. `editor_message_id` is the "Draw over the area…" message
+        `_process_one_inpaint_job`. `kind` is what the drawn mask is for —
+        the relay itself is generic and doesn't care, but the poller needs
+        it once the mask comes back to pick the follow-up: "hand"/"fix"/
+        "detail" (→ `post_process(kind="hand_drawn")`/`kind="fix_drawn")`
+        and the matching status label/redo button), "regions"/"kontext"
+        (`PAINT_REGIONS_JOB_KIND`/`KONTEXT_JOB_KIND` in `handlers.py`) and
+        "pose" (`POSE_JOB_KIND`, `/pose`'s skeleton editor). Defaults to
+        "hand" so a row written before this field existed still resolves
+        to its original behavior. `editor_message_id` is the "Draw over the area…" message
         carrying the "🎨 Open mask editor" button, which the poller deletes
         once the mask comes back (None for rows written before this field
         existed — nothing to delete then). `background_file_id` is only for
