@@ -99,6 +99,14 @@ _STRENGTH_FIELD_LABELS = {"m": "Model strength", "c": "Clip strength"}
 #: `_lora_field_keyboard`.
 _STRENGTH_STEP = 0.05
 
+#: Bounds every strength write path (stepper and custom-value entry) keeps
+#: inside. Repeated "➖" used to drive a strength negative and store it;
+#: a negative LoRA strength isn't a workflow this bot supports, and past
+#: 2.0 the LoRA only burns itself into the image — same ceiling as
+#: `handlers.POSE_STRENGTH_MAX`, same intent as `_parse_pose_strength`.
+_STRENGTH_MIN = 0.0
+_STRENGTH_MAX = 2.0
+
 #: Shown (with just a Close button) when the resolved checkpoint has no
 #: profile, or a profile with an empty `loras` list — there's nothing to
 #: toggle either way.
@@ -573,6 +581,11 @@ async def handle_lora_custom_value_message(
         value = float(raw_value)
     except ValueError:
         await message.reply_text("Invalid value — send a plain number, e.g. 0.8.")
+        return True
+    if not _STRENGTH_MIN <= value <= _STRENGTH_MAX:
+        await message.reply_text(
+            f"Strength must be between {_STRENGTH_MIN:g} and {_STRENGTH_MAX:g}."
+        )
         return True
 
     chat_id = update.effective_chat.id

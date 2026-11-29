@@ -711,3 +711,74 @@ async def test_reload_action_announces_newly_discovered_loras(storage: Storage):
 
     query.message.reply_text.assert_awaited_once()
     assert "New LoRA" in query.message.reply_text.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_stepper_clamps_at_zero_and_the_ceiling(storage: Storage):
+    """Repeated "➖" used to drive a strength negative and store it — the
+    stepper must clamp like `handlers._parse_pose_strength` does."""
+    storage.set_checkpoint(1, "ckpt.safetensors")
+    storage.set_lora_strength_override(
+        1, "ckpt.safetensors", "styleA.safetensors", "strength_model", 0.05
+    )
+    query = AsyncMock()
+    query.data = "lr:d:m:0:-0.05"
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_chat.id = 1
+    update.effective_user.id = 1
+    context = _context(storage, [_profile_with_loras()])
+
+    await lora_callback(update, context)
+
+    assert storage.get_lora_strength_overrides(1, "ckpt.safetensors") == {
+        "styleA.safetensors": {"strength_model": 0.0}
+    }
+
+    storage.set_lora_strength_override(
+        1, "ckpt.safetensors", "styleA.safetensors", "strength_model", 2.0
+    )
+    query.data = "lr:d:m:0:0.05"
+    await lora_callback(update, context)
+    assert storage.get_lora_strength_overrides(1, "ckpt.safetensors") == {
+        "styleA.safetensors": {"strength_model": 2.0}
+    }
+
+
+@pytest.mark.asyncio
+async def test_custom_strength_rejects_out_of_bounds_values(storage: Storage):
+    storage.set_checkpoint(1, "ckpt.safetensors")
+    context = _context(storage, [_profile_with_loras()])
+    from comfytelegram.topics import NO_TOPIC
+
+    context.chat_data["awaiting_lora_strength"] = {
+        NO_TOPIC: ("ckpt.safetensors", "styleA.safetensors", "strength_model", 0)
+    }
+    message = AsyncMock()
+    message.text = "3.5"
+    message.message_thread_id = None
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    assert await handle_lora_custom_value_message(update, context) is True
+    assert storage.get_lora_strength_overrides(1, "ckpt.safetensors") == {}
+    assert "between" in message.reply_text.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_malformed_index_payloads_toast_instead_of_raising(storage: Storage):
+    """`lr:t` (no index), `lr:t:x` and `lr:d:m:x:0.05` used to raise
+    IndexError/ValueError on the hard unpack and `int()` conversions."""
+    storage.set_checkpoint(1, "ckpt.safetensors")
+    for data in ("lr:t", "lr:t:x", "lr:d:m:x:0.05", "lr:c:m:x", "lr:f"):
+        query = AsyncMock()
+        query.data = data
+        update = MagicMock()
+        update.callback_query = query
+        update.effective_chat.id = 1
+        update.effective_user.id = 1
+        await lora_callback(update, _context(storage, [_profile_with_loras()]))
+        query.answer.assert_awaited_once_with(
+            "That button is from an older version of this bot.", show_alert=True
+        )
