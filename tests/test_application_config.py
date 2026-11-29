@@ -26,6 +26,7 @@ from comfytelegram.settings import Settings
 def _application(tmp_path):
     return build_application(
         Settings(
+            _env_file=None,
             telegram_bot_token="123:abc",
             state_db_path=tmp_path / "state.sqlite3",
             tags_db_path=tmp_path / "tags.sqlite3",

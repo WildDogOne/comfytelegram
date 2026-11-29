@@ -11,6 +11,14 @@ def _no_staged_sam_encoder(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _no_staged_wd14_model(monkeypatch, tmp_path):
+    """Same for the WD14 tagger (`Settings.wd14_model_dir`): a locally
+    staged `models/wd14/` would make tag-analysis tests run real ONNX
+    inference on their dummy images."""
+    monkeypatch.setenv("WD14_MODEL_DIR", str(tmp_path / "no-wd14"))
+
+
+@pytest.fixture(autouse=True)
 def _no_staged_pose_detector(monkeypatch, tmp_path):
     """Same for `/pose`'s DWPose detector (`Settings.pose_detector_path`/
     `pose_estimator_path`): a locally staged model would make pose tests
