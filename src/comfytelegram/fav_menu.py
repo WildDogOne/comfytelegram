@@ -36,11 +36,11 @@ import re
 
 from telegram import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import InlineKeyboardButtonLimit, KeyboardButtonStyle
-from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from comfytelegram.auth import reject_if_unauthorized, reject_if_unauthorized_callback
 from comfytelegram.message_text import message_text
+from comfytelegram.safe_edit import edit_message_text_safely
 from comfytelegram.settings import Settings
 from comfytelegram.storage import Storage
 from comfytelegram.tags import TagDatabase, TagSource, category_label
@@ -318,16 +318,6 @@ def _apply_edit(storage: Storage, user_id: int, fav: dict, field: str, raw: str)
     return None
 
 
-async def _safe_edit_message(query, text: str, reply_markup: InlineKeyboardMarkup) -> None:
-    """See `settings_menu._safe_edit_message` — swallow "message is not
-    modified" from a double-tap."""
-    try:
-        await query.edit_message_text(text, reply_markup=reply_markup)
-    except BadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
-
-
 async def favs_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """`/favs` — open the favorites browser on its category list."""
     settings: Settings = context.bot_data["settings"]
@@ -414,7 +404,7 @@ async def fav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 keyboard = InlineKeyboardMarkup(
                     [[InlineKeyboardButton("‹ Cancel", callback_data=f"fv:ex:{fav['name']}")]]
                 )
-            await _safe_edit_message(query, _edit_prompt_text(fav, field), keyboard)
+            await edit_message_text_safely(query, _edit_prompt_text(fav, field), keyboard)
             return
 
         if action == "ec":
@@ -422,12 +412,12 @@ async def fav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             storage.update_favorite(user_id, fav["name"], category=sub)
             await query.answer(f"Moved to {sub}.")
             fav = storage.get_favorite(user_id, fav["name"])
-            await _safe_edit_message(query, _entry_text(fav), _entry_keyboard(fav))
+            await edit_message_text_safely(query, _entry_text(fav), _entry_keyboard(fav))
             return
 
         if action == "d":
             await query.answer()
-            await _safe_edit_message(
+            await edit_message_text_safely(
                 query, _entry_text(fav) + "\n\nDelete this favorite?", _delete_confirm_keyboard(fav)
             )
             return
@@ -435,7 +425,7 @@ async def fav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         storage.delete_favorite(user_id, fav["name"])
         await query.answer(f"Deleted '{fav['name']}'.")
         view = _category_view(storage, user_id, fav["category"])
-        await _safe_edit_message(query, *(view or _home_view(storage, user_id)))
+        await edit_message_text_safely(query, *(view or _home_view(storage, user_id)))
         return
 
     await query.answer("Unknown action.", show_alert=True)

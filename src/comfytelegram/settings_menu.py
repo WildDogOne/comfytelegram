@@ -41,6 +41,7 @@ from comfytelegram.profiles import (
     resolve_generation_params,
     resolve_profile,
 )
+from comfytelegram.safe_edit import edit_message_text_safely
 from comfytelegram.settings import Settings
 from comfytelegram.storage import IMAGE_FORMAT_JPEG, IMAGE_FORMAT_PNG, Storage
 from comfytelegram.topics import pop_pending, set_pending
@@ -337,23 +338,6 @@ async def _enum_choices(client: ComfyClient, meta: EnumFieldMeta, fallback: Any)
         return [fallback] if fallback else []
 
 
-async def _safe_edit_message(query, text: str, reply_markup: InlineKeyboardMarkup) -> None:
-    """Tapping a preset that happens to match the value already shown (e.g. a
-    batch-size preset of 1 when nothing's been overridden yet) produces a
-    byte-identical message — Telegram's edit_message_text then raises "message
-    is not modified" as a BadRequest. That's not a real failure (the value did
-    get saved; the callback's own `answer()` toast is the actual confirmation
-    the user sees), so it's swallowed here rather than tripping the bot-wide
-    error handler and showing a scary "something went wrong" message for a
-    successful save.
-    """
-    try:
-        await query.edit_message_text(text, reply_markup=reply_markup)
-    except BadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
-
-
 async def _render_field_submenu(
     query,
     context: ContextTypes.DEFAULT_TYPE,
@@ -375,7 +359,7 @@ async def _render_field_submenu(
     else:
         text = f"⚙️ Settings › {meta.label}\n\nCurrent: {_format_value(value)}"
         keyboard = _text_submenu_keyboard(meta)
-    await _safe_edit_message(query, text, keyboard)
+    await edit_message_text_safely(query, text, keyboard)
 
 
 def _resolve_effective_profile(
@@ -399,7 +383,7 @@ async def _show_home(
     to show the `/settings` home screen."""
     storage: Storage = context.bot_data["storage"]
     profile, override_fields = _resolve_effective_profile(context, chat_id, checkpoint)
-    await _safe_edit_message(
+    await edit_message_text_safely(
         query,
         _home_text(checkpoint, profile),
         _home_keyboard(

@@ -77,11 +77,15 @@ from comfytelegram.profiles import (
     apply_profile_override,
     resolve_profile,
 )
+from comfytelegram.safe_edit import edit_message_text_safely
 from comfytelegram.settings import Settings
 from comfytelegram.storage import Storage
 from comfytelegram.topics import pop_pending, set_pending
 
 logger = logging.getLogger(__name__)
+
+#: This menu's callback-data namespace, registered in `main.py`.
+LORA_CALLBACK_PREFIX = "lr:"
 
 #: `lr:d:<code>:<index>:<delta>`/`lr:c:<code>:<index>` callback codes for
 #: the two strength fields a per-LoRA screen edits — short codes rather
@@ -253,26 +257,13 @@ def _render(
     return _home_text(checkpoint, profile), _home_keyboard(profile, show_info)
 
 
-async def _safe_edit_message(query, text: str, reply_markup: InlineKeyboardMarkup) -> None:
-    """See `settings_menu._safe_edit_message` — same "message is not
-    modified" BadRequest swallowed for the same reason: the callback's own
-    `answer()` toast is the real confirmation the user sees, so a
-    byte-identical re-render (e.g. double-tapping Reset with nothing
-    overridden) shouldn't trip the bot-wide error handler."""
-    try:
-        await query.edit_message_text(text, reply_markup=reply_markup)
-    except BadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
-
-
 async def _show_home(
     query, context: ContextTypes.DEFAULT_TYPE, chat_id: int, checkpoint: str
 ) -> None:
     settings: Settings = context.bot_data["settings"]
     profile = _resolve_effective_profile(context, chat_id, checkpoint)
     text, keyboard = _render(checkpoint, profile, show_info=bool(settings.comfyui_loras_dir))
-    await _safe_edit_message(query, text, keyboard)
+    await edit_message_text_safely(query, text, keyboard)
 
 
 async def _show_lora_field(
@@ -286,10 +277,10 @@ async def _show_lora_field(
     if profile is None or index >= len(profile.loras):
         settings: Settings = context.bot_data["settings"]
         text, keyboard = _render(checkpoint, profile, show_info=bool(settings.comfyui_loras_dir))
-        await _safe_edit_message(query, text, keyboard)
+        await edit_message_text_safely(query, text, keyboard)
         return
     lora = profile.loras[index]
-    await _safe_edit_message(query, _lora_field_text(lora), _lora_field_keyboard(index, lora))
+    await edit_message_text_safely(query, _lora_field_text(lora), _lora_field_keyboard(index, lora))
 
 
 def _format_civitai_text(lora_name: str, cached: dict) -> str:
@@ -415,7 +406,7 @@ async def lora_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if action == "reload":
         await query.answer()
-        await _safe_edit_message(
+        await edit_message_text_safely(
             query,
             "🔄 Reloading model profiles and checking for new LoRAs…",
             InlineKeyboardMarkup([]),
@@ -482,7 +473,7 @@ async def lora_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 (checkpoint, lora.name, field, index),
             )
             await query.answer()
-            await _safe_edit_message(
+            await edit_message_text_safely(
                 query,
                 f"🎛 LoRAs › {_display_name(lora.name)}\n\n"
                 f"Send the new {_STRENGTH_FIELD_LABELS[code]} as a number.",

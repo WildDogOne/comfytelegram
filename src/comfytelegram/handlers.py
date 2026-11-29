@@ -149,9 +149,10 @@ from comfytelegram.regional import (
     painted_regions,
     parse_regional_prompt,
 )
+from comfytelegram.safe_edit import edit_message_text_safely, edit_reply_markup_safely
 from comfytelegram.segmentation import encode_image, sam_input_size
 from comfytelegram.settings import Settings
-from comfytelegram.settings_menu import _safe_edit_message, handle_custom_value_message
+from comfytelegram.settings_menu import handle_custom_value_message
 from comfytelegram.storage import IMAGE_FORMAT_PNG, INPAINT_JOB_TTL_SECONDS, Storage
 from comfytelegram.tags import TagDatabase, TagResult, TagSource, category_label
 from comfytelegram.topics import pop_pending, set_pending
@@ -3442,7 +3443,7 @@ async def character_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if action == "clear":
         storage.clear_active_character(chat_id)
         await query.answer("Active character cleared.")
-        await _safe_edit_message(
+        await edit_message_text_safely(
             query,
             "No character active — tap one to use it.",
             _characters_keyboard(storage.list_characters(chat_id), None),
@@ -3455,7 +3456,7 @@ async def character_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         pop_pending(context.chat_data, pending_key, query.message)
         await query.answer("Cancelled.")
-        await _safe_edit_message(
+        await edit_message_text_safely(
             query, "Cancelled — character unchanged.", InlineKeyboardMarkup([])
         )
         return
@@ -3497,7 +3498,7 @@ async def character_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     storage.set_active_character(chat_id, name)
     await query.answer(f"Activated '{name}'.")
-    await _safe_edit_message(
+    await edit_message_text_safely(
         query,
         f"Active character: {name}",
         _characters_keyboard(storage.list_characters(chat_id), name),
@@ -4808,7 +4809,7 @@ async def postprocess_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if kind == UPSCALE_CANCEL_CALLBACK_KIND:
         pop_pending(context.chat_data, "awaiting_upscale_custom_confirm", query.message)
-        await _safe_edit_message(query, "Upscale cancelled.", InlineKeyboardMarkup([]))
+        await edit_message_text_safely(query, "Upscale cancelled.", InlineKeyboardMarkup([]))
         return
 
     if kind == SWITCH_MODEL_CALLBACK_KIND:
@@ -5264,7 +5265,7 @@ async def postprocess_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 tile_controlnet_strength_override = pending_custom["tile_strength"]
                 upscale_prompt_override = pending_custom["prompt"]
                 upscale_negative_prompt_override = pending_custom["negative"]
-            await _safe_edit_message(query, "Upscaling anyway…", InlineKeyboardMarkup([]))
+            await edit_message_text_safely(query, "Upscaling anyway…", InlineKeyboardMarkup([]))
         source_bytes = await _fetch_source_image(
             client,
             context.bot,
@@ -5331,22 +5332,19 @@ async def _show_keyboard_page(query, result_id: str, page: int) -> None:
     """Swap the tapped image's keyboard to `page` in place — only the reply
     markup is edited, never the message itself, since most of these are
     photo/document messages whose text can't be edited at all (which is why
-    `settings_menu._safe_edit_message`, an `edit_message_text` wrapper,
+    `edit_message_text_safely`, an `edit_message_text` wrapper,
     isn't what's used here). Any redo rows the message carries are
     re-appended to the new page (see `_carried_extra_rows`).
 
-    A "message is not modified" BadRequest is swallowed: it means the
-    keyboard already shows that page, which happens on a double-tap or on
-    a tap replayed against a message that was already flipped, and is not
-    worth surfacing as an error."""
+    A "message is not modified" BadRequest is swallowed (see
+    `safe_edit.edit_reply_markup_safely`): it means the keyboard already
+    shows that page, which happens on a double-tap or on a tap replayed
+    against a message that was already flipped, and is not worth
+    surfacing as an error."""
     markup = _post_process_keyboard_with_extra_rows(
         result_id, _carried_extra_rows(query.message.reply_markup), page
     )
-    try:
-        await query.edit_message_reply_markup(reply_markup=markup)
-    except BadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
+    await edit_reply_markup_safely(query, markup)
 
 
 async def redo_tweak_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -7946,13 +7944,7 @@ async def pose_strength_callback(update: Update, context: ContextTypes.DEFAULT_T
             await query.message.reply_text("That image has expired — generate a new one.")
             return
         current = _deserialize_generation_params(pending["base_params"]).pose_controlnet_strength
-        try:
-            await query.edit_message_reply_markup(
-                reply_markup=_pose_strength_keyboard(target, current, selected)
-            )
-        except BadRequest as exc:
-            if "message is not modified" not in str(exc).lower():
-                raise
+        await edit_reply_markup_safely(query, _pose_strength_keyboard(target, current, selected))
         return
     if value == POSE_STRENGTH_CUSTOM:
         await query.answer()
@@ -8157,7 +8149,7 @@ def _make_cancel_callback(
             return
 
         await query.answer("Cancelled.")
-        await _safe_edit_message(query, cancelled_text, InlineKeyboardMarkup([]))
+        await edit_message_text_safely(query, cancelled_text, InlineKeyboardMarkup([]))
 
     return callback
 
