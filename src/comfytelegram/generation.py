@@ -1076,24 +1076,26 @@ def _build_fix_drawn_post_process(
     # `_fix_artifact_override_base` instead — "<profile prefix>,
     # background scenery", matched against a real krita-ai-diffusion job
     # (a genuinely blank prompt was this bot's own choice, not krita's).
+    # Which base to build on is `_fix_base_params`' answer — this function
+    # only adds the prompt rewrite on top of it.
     override_base = _fix_artifact_override_base(profiles) if profiles else None
-    if override_base is not None:
-        fix_base_params = override_base
-        checkpoint_source = "fix_artifact_checkpoint override"
-    elif base_params.uses_anima_inpaint_pipeline:
-        # No fix_artifact_checkpoint override matched, but this image's
-        # own checkpoint already has the Anima lllite patch configured
-        # — build_fix_drawn_mask's own routing check (loader=="split"
-        # and anima_lllite_inpaint_patch set) will still send this to
-        # _build_anima_fix_drawn_mask, which documents that it expects a
-        # non-blank positive prompt. A blank one here would silently
-        # reproduce the "masked region came back almost untouched"
-        # regression that whole prompt exists to avoid.
-        fix_base_params = replace(base_params, positive_prompt="background scenery")
+    fix_base_params = _fix_base_params(base_params, profiles)
+    if override_base is None:
+        if base_params.uses_anima_inpaint_pipeline:
+            # No fix_artifact_checkpoint override matched, but this image's
+            # own checkpoint already has the Anima lllite patch configured
+            # — build_fix_drawn_mask's own routing check (loader=="split"
+            # and anima_lllite_inpaint_patch set) will still send this to
+            # _build_anima_fix_drawn_mask, which documents that it expects a
+            # non-blank positive prompt. A blank one here would silently
+            # reproduce the "masked region came back almost untouched"
+            # regression that whole prompt exists to avoid.
+            fix_base_params = replace(fix_base_params, positive_prompt="background scenery")
+        else:
+            fix_base_params = replace(fix_base_params, positive_prompt="")
         checkpoint_source = "image's own checkpoint"
     else:
-        fix_base_params = replace(base_params, positive_prompt="")
-        checkpoint_source = "image's own checkpoint"
+        checkpoint_source = "fix_artifact_checkpoint override"
     fix_params = DrawnMaskFixParams()
     if denoise_override is not None:
         fix_params = replace(
