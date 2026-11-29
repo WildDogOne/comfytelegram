@@ -55,6 +55,9 @@ FAVORITE_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 #: (`$artist?`) later, so the same "typeable" reasoning applies.
 FAVORITE_CATEGORY_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
 
+#: This menu's callback-data namespace, registered in `main.py`.
+FAV_CALLBACK_PREFIX = "fv:"
+
 FAV_HELP = (
     "Save tags, artist names or short prompt phrases to reuse later:\n"
     "/fav <category> <name> | <text> [| <note>]\n"

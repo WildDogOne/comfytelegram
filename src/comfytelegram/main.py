@@ -22,17 +22,20 @@ from telegram.ext import (
 from telegram.request import HTTPXRequest
 
 from comfytelegram.comfy_client import ComfyClient
-from comfytelegram.fav_menu import fav_callback, fav_command, favs_command
+from comfytelegram.fav_menu import FAV_CALLBACK_PREFIX, fav_callback, fav_command, favs_command
 from comfytelegram.handlers import (
     AGAIN_CALLBACK_PREFIX,
     AGAIN_STREAM_CALLBACK_PREFIX,
+    CHARACTER_CALLBACK_PREFIX,
     GENERATE_FROM_PROMPT_CALLBACK_PREFIX,
     HAND_POINT_CALLBACK_PREFIX,
     HAND_POINT_DENSITY_CALLBACK_PREFIX,
     KONTEXT_CANCEL_CALLBACK_DATA,
     LORA_SWITCH_TOGGLE_CALLBACK_PREFIX,
+    MODEL_CALLBACK_PREFIX,
     POSE_CALLBACK_PREFIX,
     POSE_STRENGTH_CALLBACK_PREFIX,
+    POSTPROCESS_CALLBACK_PREFIX,
     REDO_TWEAK_CALLBACK_PREFIX,
     REGION_LORA_CALLBACK_PREFIX,
     RP_CANCEL_CALLBACK_DATA,
@@ -73,12 +76,16 @@ from comfytelegram.handlers import (
     tags_command,
 )
 from comfytelegram.lora_discovery import backfill_trigger_words, discover_new_loras
-from comfytelegram.lora_menu import lora_callback, lora_command
+from comfytelegram.lora_menu import LORA_CALLBACK_PREFIX, lora_callback, lora_command
 from comfytelegram.message_text import TEXT_CONTENT, message_text
 from comfytelegram.profiles import load_profiles
 from comfytelegram.progress import DRAFT_BOARDS_KEY, DraftBoards
 from comfytelegram.settings import Settings, load_settings
-from comfytelegram.settings_menu import settings_callback, settings_command
+from comfytelegram.settings_menu import (
+    SETTINGS_CALLBACK_PREFIX,
+    settings_callback,
+    settings_command,
+)
 from comfytelegram.storage import Storage
 from comfytelegram.tags import TagDatabase, refresh_if_stale
 
@@ -433,8 +440,12 @@ def build_application(settings: Settings) -> Application:
 
     for name, callback, _ in _COMMANDS:
         application.add_handler(CommandHandler(name, callback))
-    application.add_handler(CallbackQueryHandler(model_callback, pattern=r"^model:"))
-    application.add_handler(CallbackQueryHandler(postprocess_callback, pattern=r"^pp:"))
+    application.add_handler(
+        CallbackQueryHandler(model_callback, pattern=rf"^{MODEL_CALLBACK_PREFIX}")
+    )
+    application.add_handler(
+        CallbackQueryHandler(postprocess_callback, pattern=rf"^{POSTPROCESS_CALLBACK_PREFIX}")
+    )
     application.add_handler(
         CallbackQueryHandler(
             hand_point_density_callback, pattern=rf"^{HAND_POINT_DENSITY_CALLBACK_PREFIX}"
@@ -472,10 +483,16 @@ def build_application(settings: Settings) -> Application:
             generate_from_prompt_callback, pattern=rf"^{GENERATE_FROM_PROMPT_CALLBACK_PREFIX}"
         )
     )
-    application.add_handler(CallbackQueryHandler(settings_callback, pattern=r"^st:"))
-    application.add_handler(CallbackQueryHandler(lora_callback, pattern=r"^lr:"))
-    application.add_handler(CallbackQueryHandler(character_callback, pattern=r"^char:"))
-    application.add_handler(CallbackQueryHandler(fav_callback, pattern=r"^fv:"))
+    application.add_handler(
+        CallbackQueryHandler(settings_callback, pattern=rf"^{SETTINGS_CALLBACK_PREFIX}")
+    )
+    application.add_handler(
+        CallbackQueryHandler(lora_callback, pattern=rf"^{LORA_CALLBACK_PREFIX}")
+    )
+    application.add_handler(
+        CallbackQueryHandler(character_callback, pattern=rf"^{CHARACTER_CALLBACK_PREFIX}")
+    )
+    application.add_handler(CallbackQueryHandler(fav_callback, pattern=rf"^{FAV_CALLBACK_PREFIX}"))
     application.add_handler(
         CallbackQueryHandler(pose_callback, pattern=rf"^{POSE_CALLBACK_PREFIX}")
     )
