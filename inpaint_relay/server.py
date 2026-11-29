@@ -201,6 +201,23 @@ MAX_POSE_BYTES = 64 * 1024
 #: at the source's size, a few MB at most even for a 4096px upscale.
 MAX_MASK_BYTES = 32 * 1024 * 1024
 
+#: Largest `image`/`initial_mask` parts `POST /jobs` accepts. Secret-gated
+#: like every job route, but jobs are held in RAM, so a leaked shared
+#: secret must not turn into unbounded memory: comfytelegram sends a
+#: display-JPEG-compressed source (`handlers._to_display_jpeg`), well
+#: under this.
+MAX_IMAGE_BYTES = 50 * 1024 * 1024
+
+#: Largest body `PUT /jobs/{token}/embedding` accepts — the SAM encoder's
+#: embedding tensor, a couple of MB.
+MAX_EMBEDDING_BYTES = 10 * 1024 * 1024
+
+#: Every `Job.mode` the relay has an editor page and submit path for.
+#: An unknown mode (a bot-side typo, or meta from an incompatible build)
+#: must 400 — silently falling back to the plain "mask" canvas would hide
+#: the mismatch and hand the user the wrong editor.
+KNOWN_JOB_MODES = {"mask", "mask_prompt", "regions", "pose"}
+
 #: Only the editor pages run scripts: their own inline code,
 #: `telegram-web-app.js`, and onnxruntime-web for "✨ Smart" select (pinned
 #: to the exact version `index.html` loads, and integrity-checked there
@@ -407,6 +424,30 @@ def _parse_segmentation(value: Any) -> dict[str, Any] | None:
     return {"decoder_url": url, "width": width, "height": height}
 
 
+async def _read_capped(upload, limit: int, label: str) -> bytes:
+    """Read a multipart file part with a hard size cap — read one byte
+    past the limit so "too large" is distinguishable from "exactly the
+    limit" without buffering the whole part first."""
+    data = await upload.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(status_code=413, detail=f"{label} too large")
+    return data
+
+
+async def _read_body_capped(request: Request, limit: int, label: str) -> bytes:
+    """Read a raw request body chunk-by-chunk with a hard size cap — the
+    way `await request.body()` cannot be capped: it buffers the whole
+    (possibly enormous) body before the caller ever sees a length."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail=f"{label} too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.post("/jobs", dependencies=[Depends(require_shared_secret)])
 async def create_job(request: Request) -> dict[str, str]:
     """comfytelegram pushes the source image here (multipart: an `image`
@@ -440,21 +481,24 @@ async def create_job(request: Request) -> dict[str, str]:
         upload = form.get("image")
         if upload is None or isinstance(upload, str):
             raise HTTPException(status_code=400, detail="Missing image part")
-        image = await upload.read()
+        image = await _read_capped(upload, MAX_IMAGE_BYTES, "Image")
         meta = _parse_job_meta(form.get("meta"))
         mask_part = form.get("initial_mask")
         initial_mask = (
-            await mask_part.read()
+            await _read_capped(mask_part, MAX_IMAGE_BYTES, "Initial mask")
             if mask_part is not None and not isinstance(mask_part, str)
             else None
         )
     if not image:
         raise HTTPException(status_code=400, detail="Empty image")
+    mode = meta.get("mode", "mask")
+    if mode not in KNOWN_JOB_MODES:
+        raise HTTPException(status_code=400, detail=f"Unknown job mode {mode!r}")
     token = secrets.token_urlsafe(24)
     _jobs[token] = Job(
         image=image,
         image_content_type=_sniff_content_type(image),
-        mode=meta.get("mode", "mask"),
+        mode=mode,
         positive_prompt=meta.get("positive"),
         negative_prompt=meta.get("negative"),
         readonly_info=meta.get("readonly"),
@@ -482,7 +526,7 @@ async def put_embedding(token: str, request: Request) -> dict[str, bool]:
     so the editor button never waits on the encoder."""
     _prune_expired_jobs()
     job = _get_job_or_404(token)
-    body = await request.body()
+    body = await _read_body_capped(request, MAX_EMBEDDING_BYTES, "Embedding")
     if not body:
         raise HTTPException(status_code=400, detail="Empty request body")
     job.embedding = body
@@ -643,6 +687,11 @@ async def submit_mask(token: str, request: Request) -> dict[str, bool]:
     mask = await mask_file.read(MAX_MASK_BYTES + 1)
     if len(mask) > MAX_MASK_BYTES:
         raise HTTPException(status_code=413, detail="Mask too large")
+    if not mask:
+        # an empty mask would come back through `GET /jobs/{token}/result`
+        # as a successful submission and the bot would run its detailer
+        # over nothing — `POST /jobs` guards "Empty image" the same way
+        raise HTTPException(status_code=400, detail="Empty mask")
     # Parsed before anything is written, so a rejected request leaves the
     # job untouched and the editor can retry.
     denoise = _parse_denoise(form.get("denoise")) if job.mode == "mask_prompt" else None
