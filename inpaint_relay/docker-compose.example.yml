@@ -24,8 +24,13 @@ services:
       - traefik.http.routers.inpaint-relay.entrypoints=web,websecure
       - traefik.http.routers.inpaint-relay.tls.certresolver=mytlschallenge
       - traefik.http.services.inpaint-relay.loadbalancer.server.port=8000
-      # Without this line the headers middleware below is defined but never applied.
-      - traefik.http.routers.inpaint-relay.middlewares=inpaint-relay@docker
+      # No `...routers.inpaint-relay.middlewares=...` label on purpose: no
+      # `traefik.http.middlewares.inpaint-relay.*` definition exists in this
+      # file, and Traefik silently drops a router that references an
+      # undefined middleware (the domain would 404, not just lose headers).
+      # The security headers come from `server.py` itself
+      # (`_SECURITY_HEADERS`/`_EDITOR_CSP`), so no Traefik middleware is
+      # needed here at all.
 
 networks:
   default:
