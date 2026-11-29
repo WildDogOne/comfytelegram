@@ -1028,9 +1028,10 @@ def resolve_drawn_mask_denoise(
 ) -> float:
     """The denoise a drawn-mask `post_process(kind=...)` call will actually
     run at given `override` (a "🎚️ Redo…" pick, or a "✏️ Detail Prompt"
-    submission's own value) — mirrors `post_process`'s own fallback chain
-    so handlers.py's picker can show the real current value rather than
-    "default". `"hand_drawn"`: override, else the live profile's
+    submission's own value) — `post_process`'s hand_drawn branch calls this
+    same resolver, so handlers.py's picker shows the real current value
+    rather than "default", and display and run can't drift apart.
+    `"hand_drawn"`: override, else the live profile's
     `detailer_denoise`, else `DrawnMaskHandDetailerParams`' own default.
     `"fix_drawn"`: override, else `DrawnMaskFixParams`' default for
     whichever field `_fix_drawn_denoise_field` picks."""
