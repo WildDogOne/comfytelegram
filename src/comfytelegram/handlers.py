@@ -4145,7 +4145,15 @@ async def document_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await _import_without_metadata(message, status_message, context, data, chat_id)
         return
 
-    params = _deserialize_generation_params(metadata["params"])
+    try:
+        params = _deserialize_generation_params(metadata["params"])
+    except (KeyError, TypeError, ValueError):
+        # a `params` dict this build can't make sense of (hand-edited
+        # archive, or fields from a future schema) — treat it like any
+        # other metadata-less import instead of dying on untrusted bytes
+        logger.warning("Imported image has unreadable generation metadata", exc_info=True)
+        await _import_without_metadata(message, status_message, context, data, chat_id)
+        return
     result_id = uuid.uuid4().hex[:12]
     # Telegram-only: the uploaded document *is* the lossless PNG, while the
     # embedded `filename` may name a different (or pre-edit) file on this

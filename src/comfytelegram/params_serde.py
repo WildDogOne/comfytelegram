@@ -18,9 +18,15 @@ from __future__ import annotations
 
 import base64
 from dataclasses import asdict
+from dataclasses import fields as dataclass_fields
 from typing import Any
 
 from comfytelegram.workflows import GenerationParams, LoraSpec, RegionSpec
+
+#: Field names of the two nested dataclasses, for filtering stored dicts
+#: before constructing them (see `_lora_spec`/`_region_spec`).
+_LORA_FIELDS = frozenset(f.name for f in dataclass_fields(LoraSpec))
+_REGION_FIELDS = frozenset(f.name for f in dataclass_fields(RegionSpec))
 
 
 def serialize_generation_params(params: GenerationParams) -> dict[str, Any]:
@@ -138,12 +144,15 @@ def _serialize_region(region: RegionSpec) -> dict[str, Any]:
 
 def _deserialize_region(data: dict[str, Any]) -> RegionSpec:
     """Inverse of `_serialize_region`; a box region from before painted
-    masks existed has neither mask field and gets the defaults."""
+    masks existed has neither mask field and gets the defaults. Unknown
+    keys are dropped rather than crashing the whole import (see
+    `_lora_spec`)."""
     mask_png = data.get("mask_png")
+    known = {key: value for key, value in data.items() if key in _REGION_FIELDS}
     return RegionSpec(
         **{
-            **data,
-            "loras": [LoraSpec(**lora) for lora in data.get("loras", [])],
+            **known,
+            "loras": [_lora_spec(lora) for lora in data.get("loras", [])],
             "mask_png": base64.b64decode(mask_png) if mask_png is not None else None,
         }
     )

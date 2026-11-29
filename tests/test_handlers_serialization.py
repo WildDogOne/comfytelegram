@@ -1,5 +1,5 @@
 from comfytelegram.handlers import _deserialize_generation_params, _serialize_generation_params
-from comfytelegram.workflows import GenerationParams, LoraSpec
+from comfytelegram.workflows import GenerationParams, LoraSpec, RegionSpec
 
 
 def _sample_params() -> GenerationParams:
@@ -154,6 +154,53 @@ def test_split_loader_params_roundtrip_through_serialization():
 def test_serialization_omits_seed_so_regenerate_gets_a_fresh_roll():
     data = _serialize_generation_params(_sample_params())
     assert "seed" not in data
+
+
+def test_deserialize_ignores_unknown_keys_in_nested_specs():
+    """Params stored by a *newer* bot build (or a hand-edited archive) can
+    carry keys this build's dataclasses never heard of — on untrusted
+    uploaded bytes that must degrade, not raise TypeError."""
+    data = _serialize_generation_params(_sample_params())
+    data["loras"][0]["strength_style"] = 0.5  # a field from a future build
+    data["future_field"] = 42
+    restored = _deserialize_generation_params(data)
+    assert restored.loras == _sample_params().loras
+
+
+def test_deserialize_ignores_unknown_keys_in_regions():
+    data = _serialize_generation_params(
+        GenerationParams(
+            checkpoint="ckpt.safetensors",
+            positive_prompt="a fox",
+            negative_prompt="blurry",
+            regions=[
+                RegionSpec(
+                    label="left",
+                    prompt="a fox",
+                    x=0.0,
+                    y=0.0,
+                    w=0.5,
+                    h=1.0,
+                    loras=[LoraSpec(name="a.safetensors")],
+                )
+            ],
+        )
+    )
+    data["regions"][0]["soft_weight"] = 0.3  # a field from a future build
+    data["regions"][0]["loras"][0]["whatever"] = True
+    restored = _deserialize_generation_params(data)
+    assert restored.regions[0].label == "left"
+    assert restored.regions[0].loras == [LoraSpec(name="a.safetensors")]
+
+
+def test_deserialize_rejects_a_nameless_lora_entry():
+    data = _serialize_generation_params(_sample_params())
+    data["loras"][0].pop("name")
+    try:
+        _deserialize_generation_params(data)
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        assert "name" in str(exc)
 
 
 def test_deserialize_falls_back_to_defaults_for_pre_regenerate_rows():
