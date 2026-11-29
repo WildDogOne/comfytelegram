@@ -339,8 +339,27 @@ async def fav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     storage: Storage = context.bot_data["storage"]
+    # Normalize the callback once up front instead of rewriting `action`
+    # (and `arg`) inside the dispatch below: `ef`/`ec` carry a
+    # `<sub>:<name>` argument ("fv:ef:<code>:<name>" /
+    # "fv:ec:<category>:<name>" — names and categories can't contain ':'
+    # (FAVORITE_*_RE), so this split is safe), and a malformed tap without
+    # the inner ':' used to end up with `arg=""` and the misleading "That
+    # favorite no longer exists." — it now fails the name check with a
+    # plain "Unknown action." toast.
     _, action, *rest = query.data.split(":", 2)
     arg = rest[0] if rest else ""
+    sub = ""
+    if action in ("ef", "ec"):
+        sub, sep, arg = arg.partition(":")
+        if not sep or not sub or not arg:
+            await query.answer("Unknown action.", show_alert=True)
+            return
+    elif action == "ex":
+        # "cancel the pending edit" — drop the pending flag, then show the
+        # entry again like "e"
+        pop_pending(context.chat_data, _pending_key(user_id), query.message)
+        action = "e"
 
     if action == "close":
         await query.answer()
@@ -349,42 +368,37 @@ async def fav_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     if action == "home":
         await query.answer()
-        await _safe_edit_message(query, *_home_view(storage, user_id))
+        await edit_message_text_safely(query, *_home_view(storage, user_id))
         return
 
     if action == "c":
         view = _category_view(storage, user_id, arg)
         if view is None:
             await query.answer("That category is empty now.")
-            await _safe_edit_message(query, *_home_view(storage, user_id))
+            await edit_message_text_safely(query, *_home_view(storage, user_id))
             return
         await query.answer()
-        await _safe_edit_message(query, *view)
+        await edit_message_text_safely(query, *view)
         return
 
-    if action in ("ef", "ec"):
-        # "fv:ef:<code>:<name>" / "fv:ec:<category>:<name>" — names and
-        # categories can't contain ':' (FAVORITE_*_RE), so this split is safe.
-        sub, _, arg = arg.partition(":")
-    if action == "ex":
-        pop_pending(context.chat_data, _pending_key(user_id), query.message)
-        action = "e"
-
     if action in ("e", "d", "dy", "ed", "ef", "ec"):
+        if not arg:
+            await query.answer("Unknown action.", show_alert=True)
+            return
         fav = storage.get_favorite(user_id, arg)
         if fav is None:
             await query.answer("That favorite no longer exists.")
-            await _safe_edit_message(query, *_home_view(storage, user_id))
+            await edit_message_text_safely(query, *_home_view(storage, user_id))
             return
 
         if action == "e":
             await query.answer()
-            await _safe_edit_message(query, _entry_text(fav), _entry_keyboard(fav))
+            await edit_message_text_safely(query, _entry_text(fav), _entry_keyboard(fav))
             return
 
         if action == "ed":
             await query.answer()
-            await _safe_edit_message(
+            await edit_message_text_safely(
                 query, _entry_text(fav) + "\n\nWhat do you want to change?", _edit_keyboard(fav)
             )
             return

@@ -428,3 +428,18 @@ def test_edit_callback_data_fits_telegram_limit():
         for b in _buttons(markup):
             if b.callback_data:
                 assert len(b.callback_data.encode()) <= 64
+
+
+@pytest.mark.asyncio
+async def test_category_pick_without_a_name_toasts_unknown_action(storage: Storage):
+    """`fv:ec:<category>` without the `:<name>` half used to end up with
+    `arg=""` after the in-branch rewrite and answer the misleading "That
+    favorite no longer exists." — malformed callback data is now rejected
+    by the up-front normalization."""
+    storage.save_favorite(7, "wlop", "artist", "by wlop")
+    update, query = _callback_update("fv:ec:pose")
+    await fav_callback(update, _context(storage))
+
+    query.answer.assert_awaited_once_with("Unknown action.", show_alert=True)
+    query.edit_message_text.assert_not_awaited()
+    assert storage.get_favorite(7, "wlop")["category"] == "artist"
