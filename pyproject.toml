@@ -28,6 +28,12 @@ packages = ["src/comfytelegram"]
 [tool.ruff]
 line-length = 100
 
+[tool.pytest.ini_options]
+# The root suite only; `inpaint_relay/tests` runs against its own venv
+# (`uv run --project inpaint_relay pytest` from `inpaint_relay/`) —
+# fastapi/httpx aren't installed in this one.
+testpaths = ["tests"]
+
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",

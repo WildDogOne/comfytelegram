@@ -16,5 +16,14 @@ dependencies = [
 # built/installed itself, just its dependencies resolved.
 package = false
 
+[dependency-groups]
+# Test-only deps for `tests/` (starlette's TestClient needs httpx) — run
+# with `uv run --project inpaint_relay pytest` from this directory.
+dev = [
+    "httpx>=0.28.0",
+    "pillow>=11",
+    "pytest>=9.1.1",
+]
+
 [tool.ruff]
 line-length = 100
