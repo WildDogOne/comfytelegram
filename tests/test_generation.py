@@ -1580,7 +1580,7 @@ async def test_post_process_fix_drawn_sizes_mask_grow_from_drawn_mask_not_fixed_
     same fixed `DrawnMaskFixParams.mask_grow`/`mask_blur`/`blend` regardless
     of how big the actual drawn mark was — krita-ai-diffusion computes these
     per job from the mark's own bounding-box size instead
-    (`_dynamic_fix_mask_params`). A small mark and a huge one on the same
+    (`_native_fix_mask_params`). A small mark and a huge one on the same
     image size should come out with different `INPAINT_ExpandMask.grow`."""
     source = _solid_png(2000, 2000, (255, 0, 0))
     small_mask = _rect_mask_png(2000, 2000, (975, 975, 1025, 1025))  # 50x50

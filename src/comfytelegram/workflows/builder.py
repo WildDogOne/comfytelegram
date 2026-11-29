@@ -239,7 +239,7 @@ class GenerationParams:
     #: XXL's own cfg=4.0) had no way to carry that into its detailer passes
     #: at all. `None` (the default, independently for each) leaves that
     #: detailer graph's own hard-coded value in place. Same
-    #: `_DETAILER_DENOISE_KINDS`/exclusions as `detailer_denoise` — never
+    #: `_DETAILER_TUNABLE_KINDS`/exclusions as `detailer_denoise` — never
     #: applied to `"fix_drawn"`, and for `"hand_drawn"` unconditionally
     #: (there's no per-submission one-shot override for cfg/steps the way
     #: "✏️ Detail Prompt" has for denoise).
@@ -1246,7 +1246,7 @@ class DrawnMaskFixParams:
     #: job's own values exactly (captured from /history, not guessed), for a
     #: mask with a ~350px bounding-box diagonal. `generation.post_process`
     #: overrides `mask_grow`/`mask_blur`/`blend` per call instead of using
-    #: these defaults directly — see `_dynamic_fix_mask_params` — since
+    #: these defaults directly — see `_native_fix_mask_params` — since
     #: krita computes them from each job's own drawn-mask size rather than
     #: using one fixed value for every mask; these three stay as the
     #: fallback for direct callers (tests, `scripts/smoke_test*.py`) that
@@ -1326,7 +1326,7 @@ class DrawnMaskFixParams:
     #: and "native" pixels obvious.
     result_upscale_model: str = "RealESRGAN_x4.pth"
     #: `_build_anima_fix_drawn_mask`'s hi-res second pass (see
-    #: `generation._fix_drawn_refine_region` for when it runs at all, and
+    #: `generation._fix_drawn_geometry` for when it runs at all, and
     #: this module's `_build_anima_refine_pass`): the denoise that pass
     #: samples the upscaled crop at.
     #:
@@ -1671,7 +1671,7 @@ def build_fix_drawn_mask(
     mask instead of the whole (downscaled) scene, which starved the model
     of the surrounding context it needs to know what to continue.
 
-    `refine_region` (`generation._fix_drawn_refine_region`, Anima path only)
+    `refine_region` (`generation._fix_drawn_geometry`, Anima path only)
     turns on the hi-res second pass — `((x, y, w, h), (refine_w, refine_h))`,
     the region around the mask to re-diffuse in `image_size`'s own pixel
     space plus the resolution to do it at. `None` skips that pass entirely.
@@ -1778,7 +1778,7 @@ def _build_anima_fix_drawn_mask(
       single-pass version of this function was only ever faithful to
       krita's *small-canvas* case, and on a 4096x4096 source produced
       exactly the "looks like it was generated small and scaled up" result
-      that it was. See `generation._fix_drawn_refine_region`.
+      that it was. See `generation._fix_drawn_geometry`.
 
     krita's own graph ends by handing a small patch + mask back to its
     Krita-side client, which pastes it onto the canvas layer itself — this
