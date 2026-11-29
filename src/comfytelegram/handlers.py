@@ -1579,6 +1579,22 @@ def _make_stage_callback(status_message: Status):
     return on_stage
 
 
+def _batch_clamp_note(bot: Bot, chat_id: int, message_thread_id: int | None = None):
+    """`generation.NoteCallback` that posts a clamp note (see
+    `_clamp_batch_for_vram`) as its own chat message — the status message
+    is owned by the progress callback, and the note has to stay readable
+    after the run ends anyway. A failed courtesy note must never take the
+    generation down with it."""
+
+    async def on_note(note: str) -> None:
+        try:
+            await bot.send_message(chat_id, note, message_thread_id=message_thread_id)
+        except Exception:  # noqa: BLE001 - Telegram errors: the note is courtesy
+            logger.warning("could not deliver the batch-clamp note to chat %s", chat_id)
+
+    return on_note
+
+
 async def _run_reporting_errors(
     status_message: Status, label: str, log_label: str, awaitable: Awaitable[T]
 ) -> T | None:
@@ -2828,6 +2844,11 @@ async def _run_paint_regions_job(
             regions=resolved_regions,
             overrides=overrides,
             on_progress=_make_progress_callback(status_message),
+            on_note=_batch_clamp_note(bot, chat_id, message_thread_id),
+            # A frozen-seed re-run must keep the batch size it reproduces
+            # (see `generation._run_txt2img`); a fresh-seed one is a normal
+            # batch and clamps like any other generation.
+            clamp_batch=seed is None,
             # The pose the painted-over image was made with, not the chat's
             # current one — this re-run is about keeping that layout.
             pose_png=full_params.pose_png,
@@ -3857,6 +3878,7 @@ async def generate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             raw_negative_prompt=raw_negative,
             overrides=size or None,
             on_progress=_make_progress_callback(status_message, label=label),
+            on_note=_batch_clamp_note(context.bot, chat_id, message.message_thread_id),
             pose_png=pose_png,
             pose_strength=storage.get_pose_strength(chat_id),
         ),
@@ -5956,6 +5978,9 @@ async def again_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             on_progress=_make_progress_callback(status_message),
             auto_region_loras=storage.get_region_lora_auto(chat_id),
             on_stage=_make_stage_callback(status_message),
+            on_note=_batch_clamp_note(
+                context.bot, chat_id, query.message.message_thread_id if query.message else None
+            ),
             profiles=context.bot_data["profiles"],
         ),
     )
@@ -6098,6 +6123,9 @@ async def generate_from_prompt_callback(update: Update, context: ContextTypes.DE
             raw_positive_prompt=stored["prompt"],
             raw_negative_prompt=stored["negative_prompt"],
             on_progress=_make_progress_callback(status_message, label=label),
+            on_note=_batch_clamp_note(
+                context.bot, chat_id, query.message.message_thread_id if query.message else None
+            ),
             pose_png=pose_png,
             pose_strength=storage.get_pose_strength(chat_id),
         ),
@@ -6331,6 +6359,7 @@ async def _generate_regional(
             on_progress=_make_progress_callback(status_message, label=label),
             auto_region_loras=storage.get_region_lora_auto(chat_id),
             on_stage=_make_stage_callback(status_message),
+            on_note=_batch_clamp_note(context.bot, chat_id, message.message_thread_id),
             pose_png=pose_png,
             pose_strength=storage.get_pose_strength(chat_id),
         ),
@@ -8204,6 +8233,12 @@ async def _run_pose_strength_redo(
             params,
             seed=seed,
             on_progress=_make_progress_callback(status_message, label=label),
+            on_note=_batch_clamp_note(context.bot, chat_id, anchor.message_thread_id),
+            # frozen-seed: the whole batch re-runs to reproduce this image's
+            # noise slice, so the batch size is load-bearing (see
+            # `generation._run_txt2img`); the fresh-seed fallback is a batch
+            # of one and never clamps anyway
+            clamp_batch=seed is None,
         ),
     )
     if images is None:

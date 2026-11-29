@@ -67,6 +67,11 @@ ProgressCallback = Callable[[JobProgress], Awaitable[None]]
 #: Told the name of each extra stage a run goes through after its main graph
 #: (a regional LoRA pass), for a status line — see `generate`.
 StageCallback = Callable[[str], Awaitable[None]]
+#: Told about something the run changed on its own before starting — the
+#: VRAM batch clamp's "batch clamped 100→78" note (see
+#: `_clamp_batch_for_vram`) — so the user learns why fewer images came
+#: back than they asked for.
+NoteCallback = Callable[[str], Awaitable[None]]
 
 
 @dataclass
@@ -880,6 +885,103 @@ def _tag_images(
     ]
 
 
+# --- VRAM-aware batch clamp -----------------------------------------------------
+#
+# The KSampler samples a latent batch all at once — unlike VAE decode (which
+# ComfyUI auto-chunks by free VRAM and retries tiled), it can't split the
+# batch, so an over-large `batch_size` OOMs the *sampling* pass: a caught
+# `execution_error` that fails the job and unloads every model. `settings_menu`
+# keeps `batch_size` unbounded on purpose (upper bounds are the user's call),
+# so `_run_txt2img` pre-flight-checks it instead: estimate the largest batch
+# the GPU can take right now, clamp the graph to it, and tell the user.
+#
+# The estimate only needs the *marginal* cost of one extra latent — live
+# `vram_free` from `/system_stats` (bytes) already nets out loaded weights
+# and activations — and activation memory scales with pixel count, so
+# `marginal_MB ≈ batch_vram_mb_per_mp × (W·H)/1MP` (profile-set; the default
+# is calibrated on this install). Attention's quadratic term is ignored: it
+# only matters past ~1.5MP, which is tiling territory anyway.
+
+#: One extra batch image's sampling cost at 1 megapixel, in MB, for a profile
+#: that doesn't set `batch_vram_mb_per_mp`. Measured live on this install
+#: (Nov 2026, 24GB 4090, ComfyUI 0.43 / cudaMallocAsync): the KSampler OOMs
+#: between 96 and 112 images at 1024² and passes 48 at 1536² — a ~115MP
+#: total-pixels ceiling either way, i.e. a marginal cost of only ~120MB/MP.
+#: 250 is ~2x that, so the clamp fires well before the real OOM. Community
+#: rules of thumb (~2000 SDXL) are off by an order of magnitude on current
+#: builds (fp16 + memory-efficient attention).
+DEFAULT_BATCH_VRAM_MB_PER_MP = 250
+
+#: Headroom kept free on top of the estimate — `/system_stats` is a snapshot
+#: another queued job may already have eaten into, and the per-MP constant is
+#: itself an estimate.
+_VRAM_CLAMP_RESERVE_MB = 1024
+
+
+def _max_safe_batch(stats: dict[str, Any], width: int, height: int, mb_per_mp: int) -> int | None:
+    """Largest batch size the report's roomiest device can sample at
+    `width`×`height`, or None when the report has no usable VRAM numbers
+    (CPU-only ComfyUI, an unexpected shape) and clamping would be guesswork."""
+    if width <= 0 or height <= 0:
+        # a nonsensical size (hand-edited profile default, future unvalidated
+        # override path) makes the marginal cost 0 and the estimate absurd
+        return None
+    best_free: float | None = None
+    for device in stats.get("devices") or []:
+        if not isinstance(device, dict):
+            continue
+        # `vram_free` is the device's actual free VRAM (what ComfyUI's own
+        # memory bar reads); `torch_vram_free` only tracks torch's allocator
+        # pool, which the `cudaMallocAsync` backend keeps tiny (hundreds of
+        # MB on a 24GB card) — usable only as a fallback on builds without
+        # `vram_free`. Both are BYTES.
+        free = device.get("vram_free")
+        if free is None:
+            free = device.get("torch_vram_free")
+        # `bool` is an `int` subclass — a JSON `true` is not a VRAM number
+        if (
+            isinstance(free, (int, float))
+            and not isinstance(free, bool)
+            and (best_free is None or free > best_free)
+        ):
+            best_free = free
+    if best_free is None:
+        return None
+    usable = best_free / 1_000_000 - _VRAM_CLAMP_RESERVE_MB
+    if usable <= 0:
+        return 1
+    marginal = mb_per_mp * (width * height) / 1_000_000
+    return 1 + int(usable // marginal)
+
+
+async def _clamp_batch_for_vram(
+    client: ComfyClient,
+    params: GenerationParams,
+    profiles: list[ModelProfile] | None,
+) -> int | None:
+    """Batch size to actually queue for `params`, or less when
+    `/system_stats` says the GPU can't sample that many latents at this
+    resolution. None (never clamp) when the stats call fails, the report has
+    an unexpected shape, or it carries no VRAM numbers — a broken estimate
+    must not silently override what the user asked for, much less raise and
+    kill the generation it was only meant to protect."""
+    profile = resolve_profile(params.checkpoint, profiles or [])
+    mb_per_mp = (
+        profile.batch_vram_mb_per_mp
+        if profile and profile.batch_vram_mb_per_mp
+        else DEFAULT_BATCH_VRAM_MB_PER_MP
+    )
+    try:
+        stats = await client.get_system_stats()
+        max_batch = _max_safe_batch(stats, params.width, params.height, mb_per_mp)
+    except Exception as exc:  # noqa: BLE001 - any transport/parse failure: no clamp
+        logger.warning("batch clamp skipped, /system_stats failed: %s", exc)
+        return None
+    if max_batch is None:
+        logger.info("batch clamp skipped, /system_stats reported no VRAM numbers")
+    return max_batch
+
+
 async def _run_txt2img(
     client: ComfyClient,
     params: GenerationParams,
@@ -888,6 +990,8 @@ async def _run_txt2img(
     on_progress: ProgressCallback | None = None,
     auto_region_loras: bool = False,
     on_stage: StageCallback | None = None,
+    on_note: NoteCallback | None = None,
+    clamp_batch: bool = True,
     profiles: list[ModelProfile] | None = None,
 ) -> list[GeneratedImage]:
     """The shared txt2img pipeline behind `generate` and `repeat`: build
@@ -895,8 +999,40 @@ async def _run_txt2img(
     every output with the params it came from, split a batch into one
     `GeneratedImage` per picture, and optionally run each region's own
     LoRA pass over the results. `kind` only labels the log line and the
-    images' stored metadata (`"txt2img"` vs `"repeat"`)."""
-    prompt_graph, save_node_id = build_txt2img(params)
+    images' stored metadata (`"txt2img"` vs `"repeat"`).
+    `on_note` hears about the VRAM batch clamp when it kicks in (see
+    `_clamp_batch_for_vram`) — the graph runs with the clamped batch, but
+    `params` keeps the user's own `batch_size`, so "🔁 Generate Again"
+    re-runs their request (re-clamped against *that* moment's free VRAM)
+    instead of permanently shrinking it.
+    `clamp_batch=False` skips the clamp entirely — required for frozen-seed
+    redos ("🎨 Paint Regions", "🦴 Pose strength…"), which reproduce image
+    k of a batch by re-running the *whole batch* on the same seed and
+    keeping slice k: ComfyUI draws a batch's noise all at once, so any
+    smaller batch draws different noise and silently reproduces a *wrong*
+    image (worse than an honest OOM, which `_run_reporting_errors` already
+    reports)."""
+    queued_batch = params.batch_size
+    if clamp_batch and params.batch_size > 1:
+        max_batch = await _clamp_batch_for_vram(client, params, profiles)
+        if max_batch is not None and max_batch < params.batch_size:
+            queued_batch = max_batch
+            logger.info(
+                "batch clamped %d→%d for %dx%d on %s",
+                params.batch_size,
+                queued_batch,
+                params.width,
+                params.height,
+                params.checkpoint,
+            )
+            if on_note is not None:
+                await on_note(
+                    f"⚠️ Batch size clamped {params.batch_size}→{queued_batch} — "
+                    f"the GPU's free VRAM is only estimated to fit {queued_batch} "
+                    f"image(s) at {params.width}×{params.height}. Lower the batch "
+                    f"size or the resolution to get more."
+                )
+    prompt_graph, save_node_id = build_txt2img(replace(params, batch_size=queued_batch))
     logger.info(
         "Submitting %s: checkpoint=%s cfg=%s steps=%s regions=%s pose=%s",
         kind,
@@ -932,6 +1068,8 @@ async def generate(
     on_progress: ProgressCallback | None = None,
     auto_region_loras: bool = False,
     on_stage: StageCallback | None = None,
+    on_note: NoteCallback | None = None,
+    clamp_batch: bool = True,
     pose_png: bytes | None = None,
     pose_strength: float | None = None,
 ) -> list[GeneratedImage]:
@@ -959,7 +1097,10 @@ async def generate(
     `pose_png` is the chat's `/pose` skeleton; unless `overrides` pins the
     size, the image takes the pose's aspect ratio (`pose.size_for_pose`).
     `pose_strength` overrides the profile's `pose_controlnet_strength` for
-    it (the chat's own pick — `storage.get_pose_strength`).
+    it (the chat's own pick — `storage.get_pose_strength`). `on_note` and
+    `clamp_batch` are as in `_run_txt2img` — frozen-seed callers (a
+    "🎨 Paint Regions" re-run with a recovered seed) must pass
+    `clamp_batch=False`.
     """
     params = resolve_generation_params(
         checkpoint,
@@ -982,6 +1123,8 @@ async def generate(
         on_progress=on_progress,
         auto_region_loras=auto_region_loras,
         on_stage=on_stage,
+        on_note=on_note,
+        clamp_batch=clamp_batch,
         # `generate` resolved *this* checkpoint's profile and resolved the
         # params against it; the region-LoRA pass re-reads that one profile
         # (with its LoRA defaults), not the chat's whole profile list
@@ -1984,6 +2127,8 @@ async def repeat(
     on_progress: ProgressCallback | None = None,
     auto_region_loras: bool = False,
     on_stage: StageCallback | None = None,
+    on_note: NoteCallback | None = None,
+    clamp_batch: bool = True,
     profiles: list[ModelProfile] | None = None,
     seed: int | None = None,
 ) -> list[GeneratedImage]:
@@ -1993,7 +2138,9 @@ async def repeat(
     the same prompt without retyping it or picking a specific image.
     `auto_region_loras`/`on_stage` as in `generate`. `seed` pins the seed
     instead — "🦴 Pose strength…" re-running one image's batch to compare a
-    setting on the same noise."""
+    setting on the same noise; such frozen-seed re-runs must pass
+    `clamp_batch=False` (see `_run_txt2img`: a smaller batch draws different
+    noise and would silently reproduce the wrong slice)."""
     fresh_params = replace(full_params, seed=seed)
     return await _run_txt2img(
         client,
@@ -2002,6 +2149,8 @@ async def repeat(
         on_progress=on_progress,
         auto_region_loras=auto_region_loras,
         on_stage=on_stage,
+        on_note=on_note,
+        clamp_batch=clamp_batch,
         # `repeat` has no single resolved profile — the caller's full list
         # is what `handlers.again_callback` keeps fresh in `bot_data`
         profiles=profiles,

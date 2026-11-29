@@ -8,6 +8,30 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **VRAM-aware batch clamp**: a multi-image generation now asks ComfyUI's
+  `/system_stats` how much VRAM is actually free and, when the requested
+  `batch_size` is bigger than the GPU can sample at that resolution,
+  queues the largest batch that fits instead and posts "⚠️ Batch size
+  clamped 100→79 …" in chat — instead of the whole job dying with
+  `Allocation on device` (the KSampler can't split a latent batch; only
+  VAE decode/detailer/upscale passes self-chunk). The estimate is
+  `1 + (vram_free − 1GB) / (model cost × megapixels)`, reading the
+  device's real free VRAM in bytes (not `torch_vram_free`, which on a
+  `cudaMallocAsync` backend only tracks a tiny allocator pool). The
+  per-model cost — the new optional `batch_vram_mb_per_mp` profile key —
+  was bisected live on this 24GB 4090: ComfyUI 0.43 samples up to ~115
+  total MP of latents (96×1024² yes, 112 no; 48×1536² yes), so the
+  Illustrious-family profiles set 250 MB/MP (~2x headroom) and the
+  default is 250 — the old community rule of thumb (~2000 SDXL) is off by
+  an order of magnitude on current builds.
+  `/settings` still accepts any batch size — the clamp only happens at
+  queue time, the images keep the *requested* size in their metadata, and
+  "🔁 Generate Again" re-runs it (re-clamped against the VRAM free at
+  that moment). Frozen-seed re-runs ("🎨 Paint Regions", "🦴 Pose
+  strength…") never clamp — their whole batch re-runs to reproduce one
+  image's noise slice, so a clamped batch would silently reproduce a
+  different image. A failed or VRAM-blind `/system_stats` never clamps.
+
 - **▶️ Stream** (next to "🔁 Generate Again" on every generation's "Done"
   message): starts a `/stream` run from *that message's* generation — the
   same snapshot scoping as Generate Again, so the prompt, checkpoint, size,

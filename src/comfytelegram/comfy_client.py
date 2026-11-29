@@ -142,6 +142,17 @@ class ComfyClient:
         info = await self.get_node_info("KSampler")
         return _enum_choices(info, "scheduler")
 
+    async def get_system_stats(self) -> dict[str, Any]:
+        """`GET /system_stats` — the raw device/system report. The part
+        callers use is `devices[]`'s `vram_free`/`vram_total` (**bytes**),
+        the device's real free/total VRAM, which already nets out loaded
+        weights — see `generation._clamp_batch_for_vram`. (`torch_vram_*`
+        only tracks torch's allocator pool; on a `cudaMallocAsync` backend
+        that stays tiny and says nothing about real free VRAM.)"""
+        async with self.session.get(f"{self.http_base}/system_stats") as resp:
+            resp.raise_for_status()
+            return await resp.json()
+
     async def queue_prompt(self, prompt: dict[str, Any], *, client_id: str) -> str:
         """`POST /prompt` — submit an API-format graph for execution.
         Returns the assigned `prompt_id`; raises `ComfyUIError` if ComfyUI

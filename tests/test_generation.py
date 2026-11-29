@@ -18,6 +18,7 @@ from comfytelegram.generation import (
     _to_post_process_base,
     generate,
     post_process,
+    repeat,
 )
 from comfytelegram.png_metadata import extract_metadata
 from comfytelegram.profiles import ModelProfile, ProfileDefaults
@@ -1930,6 +1931,217 @@ async def test_generate_overrides_force_batch_size_regardless_of_profile_default
 
     assert len(images) == 1
     assert images[0].full_params.batch_size == 1
+
+
+# --- VRAM-aware batch clamp -----------------------------------------------------
+
+
+def test_max_safe_batch_matches_the_measured_4090_limit():
+    """Live-bisected on this install (ComfyUI 0.43, cudaMallocAsync): with
+    ~21.5GB free the KSampler took 96×1024² and OOMed at 112 — a ~115MP
+    ceiling. At the calibrated 250MB/MP the clamp sits at 79, safely below
+    the real OOM; the old 2000MB/MP folklore would have stopped at 10."""
+    stats = {"devices": [{"vram_free": 21_500_000_000, "vram_total": 25_257_050_112}]}
+    assert generation._max_safe_batch(stats, 1024, 1024, 250) == 79
+    assert generation._max_safe_batch(stats, 1024, 1024, 2000) == 10
+    # with the model already loaded (~15.4GB free), the measured-good
+    # 48×1024² must pass unclamped
+    loaded = {"devices": [{"vram_free": 15_394_997_040}]}
+    assert generation._max_safe_batch(loaded, 1024, 1024, 250) == 55
+
+
+def test_max_safe_batch_reads_vram_free_not_the_allocator_pool():
+    """On a `cudaMallocAsync` ComfyUI (this install), `torch_vram_*` only
+    tracks a tiny allocator pool (~200MB on a 24GB card) — reading it would
+    clamp every batch to 1. `vram_free` is the real device number;
+    `torch_vram_free` is only a fallback for builds lacking `vram_free`."""
+    real = {"devices": [{"vram_free": 15_000_000_000, "torch_vram_free": 124_000_000}]}
+    assert generation._max_safe_batch(real, 1024, 1024, 250) == 54
+    fallback = {"devices": [{"torch_vram_free": 15_000_000_000}]}
+    assert generation._max_safe_batch(fallback, 1024, 1024, 250) == 54
+
+
+def test_max_safe_batch_scales_with_resolution_and_uses_the_roomiest_device():
+    stats = {
+        "devices": [
+            {"vram_free": 2_000_000_000},  # nearly-full second GPU
+            {"vram_free": 15_000_000_000},
+        ]
+    }
+    # Half the pixels → half the marginal cost → double the fit (14 = 2×7
+    # lands exactly here, though floors can shave one off elsewhere).
+    assert generation._max_safe_batch(stats, 512, 1024, 2000) == 2 * 7
+    # Less free VRAM than the reserve leaves only a batch of one.
+    assert (
+        generation._max_safe_batch({"devices": [{"vram_free": 500_000_000}]}, 1024, 1024, 2000) == 1
+    )
+
+
+def test_max_safe_batch_none_without_usable_vram_numbers():
+    """CPU-only ComfyUI or an unexpected payload shape: the clamp must bow
+    out (None) rather than guess."""
+    assert generation._max_safe_batch({"devices": []}, 1024, 1024, 2000) is None
+    assert generation._max_safe_batch({}, 1024, 1024, 2000) is None
+    assert generation._max_safe_batch({"devices": [{"type": "cpu"}]}, 1024, 1024, 2000) is None
+    # malformed entries must be skipped, not crash the generation
+    assert generation._max_safe_batch({"devices": ["cuda:0"]}, 1024, 1024, 2000) is None
+    # `bool` is an `int` subclass — a JSON `true` is not a VRAM number
+    assert (
+        generation._max_safe_batch({"devices": [{"torch_vram_free": True}]}, 10, 10, 2000) is None
+    )
+
+
+def test_max_safe_batch_none_for_a_nonsensical_size():
+    """width/height ≤ 0 (a hand-edited profile default) would divide by a
+    zero marginal cost."""
+    stats = {"devices": [{"vram_free": 15_000_000_000}]}
+    assert generation._max_safe_batch(stats, 0, 1024, 2000) is None
+    assert generation._max_safe_batch(stats, 1024, -8, 2000) is None
+
+
+class _StubStatsComfyClient(_StubComfyClient):
+    """`_StubComfyClient` plus `get_system_stats`, for the batch-clamp tests."""
+
+    def __init__(self, stats: dict) -> None:
+        super().__init__()
+        self._stats = stats
+
+    async def get_system_stats(self) -> dict:
+        return self._stats
+
+
+class _StubFailingStatsComfyClient(_StubComfyClient):
+    async def get_system_stats(self) -> dict:
+        raise RuntimeError("connection reset")
+
+
+def _queued_batch_size(graph: dict) -> int:
+    latent = next(n for n in graph.values() if n["class_type"] == "EmptyLatentImage")
+    return latent["inputs"]["batch_size"]
+
+
+@pytest.mark.asyncio
+async def test_generate_clamps_the_queued_batch_and_notes_it():
+    """A batch bigger than the GPU can sample is queued at the estimated max
+    and the user is told — instead of walking into `Allocation on device`.
+    The images' metadata keeps the *requested* batch size, so "🔁 Generate
+    Again" re-runs the user's own request (re-clamped at that moment)."""
+    client = _StubStatsComfyClient({"devices": [{"vram_free": 4_000_000_000}]})
+    notes: list[str] = []
+
+    async def on_note(note: str) -> None:
+        notes.append(note)
+
+    images = await generate(
+        client,
+        "ckpt.safetensors",
+        "a fox",
+        None,
+        overrides={"batch_size": 16},
+        on_note=on_note,
+    )
+
+    # default 250MB/MP: 1 + floor((4000 - 1024) / 262.144) = 12
+    assert _queued_batch_size(client.queued_graph) == 12
+    assert len(notes) == 1
+    assert "16→12" in notes[0]
+    assert images[0].full_params.batch_size == 16
+
+
+@pytest.mark.asyncio
+async def test_generate_uses_the_profiles_batch_vram_mb_per_mp():
+    """A profile that knows its model is cheaper (SD1.5-class ~800MB/MP)
+    gets a higher clamp than the conservative default."""
+    profile = ModelProfile(match=["*ckpt*"], display_name="X", batch_vram_mb_per_mp=800)
+    client = _StubStatsComfyClient({"devices": [{"vram_free": 15_000_000_000}]})
+
+    await generate(client, "ckpt.safetensors", "a fox", profile, overrides={"batch_size": 16})
+
+    # 1 + floor((15000 - 1024) / (800 * 1024*1024/1e6)) = 17 ≥ 16, i.e. no
+    # clamp and no note at all.
+    assert _queued_batch_size(client.queued_graph) == 16
+
+
+@pytest.mark.asyncio
+async def test_generate_never_clamps_on_a_failed_system_stats_call():
+    """A broken estimate must not silently override the requested batch."""
+    client = _StubFailingStatsComfyClient()
+    notes: list[str] = []
+
+    async def on_note(note: str) -> None:
+        notes.append(note)
+
+    await generate(
+        client, "ckpt.safetensors", "a fox", None, overrides={"batch_size": 16}, on_note=on_note
+    )
+
+    assert _queued_batch_size(client.queued_graph) == 16
+    assert notes == []
+
+
+@pytest.mark.asyncio
+async def test_generate_skips_the_stats_call_for_a_batch_of_one():
+    """The clamp only matters for batches — a single image must not pay a
+    /system_stats round-trip."""
+
+    class _NoStatsClient(_StubComfyClient):
+        stats_called = False
+
+        async def get_system_stats(self) -> dict:
+            self.stats_called = True
+            return {"devices": [{"torch_vram_free": 0}]}
+
+    client = _NoStatsClient()
+    await generate(client, "ckpt.safetensors", "a fox", None, overrides={"batch_size": 1})
+    assert not client.stats_called
+
+
+@pytest.mark.asyncio
+async def test_repeat_clamps_a_fresh_seed_rerun():
+    """ "🔁 Generate Again" re-runs the requested batch (metadata kept it at
+    16 even though the last run clamped) and gets clamped itself to the VRAM
+    free *now*."""
+    params = GenerationParams(
+        checkpoint="ckpt.safetensors",
+        positive_prompt="a fox",
+        negative_prompt="",
+        batch_size=16,
+    )
+    client = _StubStatsComfyClient({"devices": [{"vram_free": 2_000_000_000}]})
+
+    await repeat(client, params)
+
+    # default 250MB/MP: 1 + floor((2000 - 1024) / 262.144) = 4
+    assert _queued_batch_size(client.queued_graph) == 4
+
+
+@pytest.mark.asyncio
+async def test_frozen_seed_rerun_never_clamps_the_batch():
+    """ "🎨 Paint Regions"/"🦴 Pose strength…" re-runs reproduce image k by
+    re-running the *whole batch* on the same seed and keeping slice k — a
+    clamped batch draws different noise (and can drop slice k entirely), so
+    those callers pass `clamp_batch=False` and must not even hit
+    /system_stats."""
+    client = _StubStatsComfyClient({"devices": [{"vram_free": 100_000_000}]})
+    stats_calls = 0
+
+    async def counting_stats() -> dict:
+        nonlocal stats_calls
+        stats_calls += 1
+        return {"devices": [{"vram_free": 100_000_000}]}
+
+    client.get_system_stats = counting_stats  # type: ignore[method-assign]
+    params = GenerationParams(
+        checkpoint="ckpt.safetensors",
+        positive_prompt="a fox",
+        negative_prompt="",
+        batch_size=16,
+    )
+
+    await repeat(client, params, seed=42, clamp_batch=False)
+
+    assert stats_calls == 0
+    assert _queued_batch_size(client.queued_graph) == 16
 
 
 @pytest.mark.asyncio

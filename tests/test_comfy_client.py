@@ -95,6 +95,26 @@ async def test_queue_prompt_rejects_a_non_json_error_page(monkeypatch):
     assert "502 Bad Gateway" in str(excinfo.value)
 
 
+@pytest.mark.asyncio
+async def test_get_system_stats_returns_the_device_report(monkeypatch):
+    """`/system_stats` feeds the VRAM batch clamp — the raw JSON (with
+    `devices[].vram_free`) must come back untouched."""
+    client = ComfyClient("http://example", "ws://example")
+    payload = {
+        "system": {"os": "linux"},
+        "devices": [{"name": "cuda:0", "vram_free": 15_394_997_040, "vram_total": 25_257_050_112}],
+    }
+
+    class _FakeSession:
+        def get(self, url: str):
+            assert url.endswith("/system_stats")
+            return _FakeResp(payload)
+
+    monkeypatch.setattr(client, "_session", _FakeSession())
+    stats = await client.get_system_stats()
+    assert stats["devices"][0]["vram_free"] == 15_394_997_040
+
+
 class _FakeWSMessage:
     def __init__(self, payload: dict):
         self.type = aiohttp.WSMsgType.TEXT

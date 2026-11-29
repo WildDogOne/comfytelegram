@@ -58,6 +58,7 @@ Files starting with `_` are ignored (reserved for docs/schema files).
   "pose_controlnet": null,             // OpenPose ControlNet filename for /pose (omit/null: this checkpoint can't follow a pose) — see below
   "pose_controlnet_strength": 0.8,     // ControlNetApplyAdvanced's strength for pose_controlnet
   "pose_controlnet_end": 0.8,          // ControlNetApplyAdvanced's end_percent for pose_controlnet
+  "batch_vram_mb_per_mp": null,        // extra batch image's sampling VRAM cost at 1MP, MB — the pre-flight batch clamp (omit/null: conservative default) — see below
   "anima_lllite_inpaint_patch": null,  // "split" (Anima) only: ETN_control_load weights filename for the "🩹 Fix Artifact" pass (omit/null to skip it) — see below
   "anima_lllite_inpaint_patch_strength": 1.0, // ETN_control_apply's strength for anima_lllite_inpaint_patch
   "fix_artifact_checkpoint": null      // exact filename "🩹 Fix Artifact" always uses instead of the image's own checkpoint (omit/null to keep using each image's own) — see below
@@ -438,3 +439,36 @@ in every case. The bot logs which checkpoint a given "🩹 Fix Artifact" run
 actually used (`Fix Artifact: checkpoint=... (fix_artifact_checkpoint
 override / image's own checkpoint) ...`), so this is easy to confirm
 against real results rather than guessing.
+
+### `batch_vram_mb_per_mp` — the pre-flight batch clamp
+
+The KSampler samples a whole latent batch in one pass — it can't split it
+(only VAE decode, detailers and upscales self-chunk) — so a `batch_size`
+bigger than the GPU's free VRAM fails the *whole job* with `Allocation on
+device`. `/settings` deliberately keeps `batch_size` unbounded, so the bot
+pre-flight-checks every multi-image generation instead: it reads live
+`vram_free` (bytes — the device's real free VRAM, already net of loaded
+weights; note `torch_vram_free` is *not* that, on a `cudaMallocAsync`
+backend it only tracks a tiny allocator pool) from ComfyUI's
+`/system_stats` and estimates the biggest batch that fits at the current
+resolution,
+
+```
+max_batch = 1 + floor((vram_free − 1GB reserve) / (mb_per_mp × MP))
+```
+
+clamps the queued graph to it, and tells you in chat ("⚠️ Batch size
+clamped 100→79 …") rather than failing the job. Frozen-seed re-runs ("🎨
+Paint Regions", "🦴 Pose strength…") are exempt: they re-run the whole
+batch on the original seed to reproduce one image's noise slice, and any
+smaller batch would silently reproduce a different image.
+
+`batch_vram_mb_per_mp` is that per-model marginal cost at 1 megapixel, in
+MB, measured live on this install (Nov 2026, 24GB 4090, ComfyUI 0.43): the
+KSampler took 96 images at 1024² and OOMed at 112, and took 48 at 1536² —
+a ~115 *total-MP* ceiling either way, so one extra MP of latents costs
+only ~120MB and the profiles set **250** (~2x headroom, so the clamp
+fires well before the real OOM). Community rules of thumb (~2000 SDXL,
+"batches of 4–8 on a 4090") are off by an order of magnitude on current
+builds (fp16 + memory-efficient attention). Omit the key to use the same
+250 default; set it higher for heavier architectures (Flux/Anima-style).

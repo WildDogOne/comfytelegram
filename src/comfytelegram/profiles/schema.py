@@ -148,6 +148,21 @@ class ModelProfile(BaseModel):
         ),
     )
 
+    batch_vram_mb_per_mp: int | None = Field(
+        None,
+        gt=0,
+        description=(
+            "Approximate VRAM one *extra* batch image costs at 1 megapixel, in MB — "
+            "used by the pre-flight batch clamp (see generation._clamp_batch_for_vram) "
+            "to keep a big batch_size from walking into a KSampler OOM. Measured on "
+            "this install: 250 for the Illustrious-family profiles (Banana Splitz XXL, "
+            "FurryToonMix) — a 24GB 4090 OOMs around ~115 total MP of latents. "
+            "Unset uses DEFAULT_BATCH_VRAM_MB_PER_MP (also 250, same measurement). "
+            "Only the sampling pass is clamped — ComfyUI self-chunks VAE decode, "
+            "detailer and upscale passes."
+        ),
+    )
+
     loader: Literal["checkpoint", "split"] = Field(
         "checkpoint",
         description=(

@@ -202,6 +202,7 @@
     "Illustrious"
   ],
   "vae_name": "sdxl_vae.safetensors",
+  "batch_vram_mb_per_mp": 250,
   "pose_controlnet": "illustriousXL_v10_openpose.safetensors",
   "tile_controlnet": "xinsir_tile_sdxl.safetensors",
   "tile_controlnet_strength": 0.4,
