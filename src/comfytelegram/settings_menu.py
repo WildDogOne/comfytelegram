@@ -542,9 +542,18 @@ async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     if action == "c":
-        set_pending(context.chat_data, "awaiting_field", query.message, field)
+        # the anchor message's id rides along so the success path in
+        # `handle_custom_value_message` can re-render *that* message in
+        # place (the menu's "edit in place, never spam" rule) instead of
+        # piling up fresh messages
+        set_pending(
+            context.chat_data,
+            "awaiting_field",
+            query.message,
+            (field, query.message.message_id),
+        )
         await query.answer()
-        await _safe_edit_message(
+        await edit_message_text_safely(
             query,
             f"⚙️ Settings › {meta.label}\n\nSend the new value as a message.",
             InlineKeyboardMarkup(
@@ -612,9 +621,10 @@ async def handle_custom_value_message(update: Update, context: ContextTypes.DEFA
     message as that value and return True. Otherwise return False so the
     caller treats it as a normal generation prompt."""
     message = update.effective_message
-    field = pop_pending(context.chat_data, "awaiting_field", message)
-    if field is None:
+    pending = pop_pending(context.chat_data, "awaiting_field", message)
+    if pending is None:
         return False
+    field, anchor_message_id = pending
 
     raw_value = (message_text(message) or "").strip()
     meta = FIELDS_BY_KEY.get(field)
@@ -639,18 +649,25 @@ async def handle_custom_value_message(update: Update, context: ContextTypes.DEFA
 
     storage.set_override_fields(chat_id, checkpoint, coerced)
     profile, override_fields = _resolve_effective_profile(context, chat_id, checkpoint)
-    await message.reply_text(
-        f"Updated {meta.label}.",
-        reply_markup=None,
+    # Edit the menu message that asked for the value in place into the home
+    # screen with the new value confirmed at the top — the fresh-message
+    # path this replaces spammed two new messages per accepted value.
+    text = f"✅ {meta.label} set to {_format_value(coerced[field])}.\n\n" + _home_text(
+        checkpoint, profile
     )
-    await message.reply_text(
-        _home_text(checkpoint, profile),
-        reply_markup=_home_keyboard(
-            checkpoint,
-            profile,
-            override_fields,
-            storage.get_image_format(chat_id),
-            storage.get_region_lora_auto(chat_id),
-        ),
+    keyboard = _home_keyboard(
+        checkpoint,
+        profile,
+        override_fields,
+        storage.get_image_format(chat_id),
+        storage.get_region_lora_auto(chat_id),
     )
+    try:
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=anchor_message_id, text=text, reply_markup=keyboard
+        )
+    except BadRequest:
+        # the menu message is gone (deleted, or too old to edit) — the
+        # home screen as a fresh reply is the only thing left
+        await message.reply_text(text, reply_markup=keyboard)
     return True
