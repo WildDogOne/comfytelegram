@@ -293,6 +293,15 @@ def _run_wd14(image_bytes: bytes, settings: Settings) -> str:
     # value toward ~0.5-0.7, pushing the entire tag vocabulary over any
     # reasonable threshold.
     probs = model.session.run(None, {model.input_name: image_array})[0][0]
+    # `zip` below would silently truncate to the shorter side — a mismatch
+    # means model.onnx and selected_tags.csv are from different WD14 builds
+    # (half-staged download), which would quietly score the wrong tags.
+    if len(model.tags) != len(probs):
+        raise RuntimeError(
+            f"WD14 model.onnx emitted {len(probs)} probabilities for "
+            f"{len(model.tags)} tags in selected_tags.csv — the two files "
+            f"don't match; re-download both from {settings.wd14_model_repo}"
+        )
 
     scored = [(name, category, float(prob)) for (name, category), prob in zip(model.tags, probs)]
     return select_tags(scored, settings.wd14_tag_threshold)
@@ -340,7 +349,14 @@ async def _caption_via_ollama(image_bytes: bytes, model: str, settings: Settings
     ):
         resp.raise_for_status()
         data = await resp.json()
-    return data["message"]["content"].strip()
+    try:
+        content = data["message"]["content"]
+    except (KeyError, TypeError):
+        # an Ollama version that answers a different body shape (or an
+        # error page that still answered 200) — a bare KeyError here would
+        # surface as an opaque "message" error to the user
+        raise RuntimeError(f"Unexpected Ollama /api/chat response: {str(data)[:300]}") from None
+    return content.strip()
 
 
 async def analyze_caption(image_bytes: bytes, settings: Settings) -> tuple[str, str]:
