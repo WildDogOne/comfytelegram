@@ -732,6 +732,47 @@ def build_tiled_refine(
     return _build_tiled_upscale(source_filename, base, params)
 
 
+def _apply_tile_controlnet(
+    g: PromptGraph,
+    base: PostProcessBaseParams,
+    source_image_ref: NodeRef,
+    vae_ref: NodeRef,
+    positive_ref: NodeRef,
+    negative_ref: NodeRef,
+) -> tuple[list[Any], list[Any]]:
+    # link-shaped (`[node_id, output_index]`) rather than `NodeRef`
+    # tuples: the result goes straight into later nodes' `inputs`, which
+    # every other wiring site spells as a list
+    """Apply the profile's tile ControlNet (see `PostProcessBaseParams
+    .tile_controlnet`) to `positive_ref`/`negative_ref`, conditioned on
+    `source_image_ref` — the upscale pass (`_build_tiled_upscale`) and the
+    drawn-mask detailer (`_build_drawn_mask_detailer`) wire this up
+    node-for-node identically, so it lives here once. A no-op returning
+    the refs untouched when `base.tile_controlnet` isn't set; callers with
+    an extra gate (the detailer's `enable_tile_controlnet`) check it
+    themselves before calling."""
+    if not base.tile_controlnet:
+        return list(positive_ref), list(negative_ref)
+    cn_loader = g.add(
+        "ControlNetLoader", {"control_net_name": base.tile_controlnet}, title="ControlNet Tile"
+    )
+    cn_apply = g.add(
+        "ControlNetApplyAdvanced",
+        {
+            "positive": list(positive_ref),
+            "negative": list(negative_ref),
+            "control_net": [cn_loader, 0],
+            "image": [source_image_ref, 0],
+            "vae": list(vae_ref),
+            "strength": base.tile_controlnet_strength,
+            "start_percent": 0.0,
+            "end_percent": 1.0,
+        },
+        title="Apply ControlNet Tile",
+    )
+    return [cn_apply, 0], [cn_apply, 1]
+
+
 def _build_tiled_upscale(
     source_filename: str,
     base: PostProcessBaseParams,
@@ -751,28 +792,9 @@ def _build_tiled_upscale(
         "UpscaleModelLoader", {"model_name": params.upscale_model}, title="Upscale Model"
     )
 
-    positive_ref: list[Any] = [positive, 0]
-    negative_ref: list[Any] = [negative, 0]
-    if base.tile_controlnet:
-        cn_loader = g.add(
-            "ControlNetLoader", {"control_net_name": base.tile_controlnet}, title="ControlNet Tile"
-        )
-        cn_apply = g.add(
-            "ControlNetApplyAdvanced",
-            {
-                "positive": positive_ref,
-                "negative": negative_ref,
-                "control_net": [cn_loader, 0],
-                "image": [load, 0],
-                "vae": list(vae_ref),
-                "strength": base.tile_controlnet_strength,
-                "start_percent": 0.0,
-                "end_percent": 1.0,
-            },
-            title="Apply ControlNet Tile",
-        )
-        positive_ref = [cn_apply, 0]
-        negative_ref = [cn_apply, 1]
+    positive_ref, negative_ref = _apply_tile_controlnet(
+        g, base, load, vae_ref, (positive, 0), (negative, 0)
+    )
 
     upscale = g.add(
         "UltimateSDUpscale",
@@ -2504,28 +2526,10 @@ def _build_drawn_mask_detailer(
 
     positive_ref: NodeRef = (positive, 0)
     negative_ref: NodeRef = (negative, 0)
-    if enable_tile_controlnet and base.tile_controlnet:
-        cn_loader = g.add(
-            "ControlNetLoader",
-            {"control_net_name": base.tile_controlnet},
-            title="ControlNet Tile",
+    if enable_tile_controlnet:
+        positive_ref, negative_ref = _apply_tile_controlnet(
+            g, base, load, vae_ref, positive_ref, negative_ref
         )
-        cn_apply = g.add(
-            "ControlNetApplyAdvanced",
-            {
-                "positive": list(positive_ref),
-                "negative": list(negative_ref),
-                "control_net": [cn_loader, 0],
-                "image": [load, 0],
-                "vae": list(vae_ref),
-                "strength": base.tile_controlnet_strength,
-                "start_percent": 0.0,
-                "end_percent": 1.0,
-            },
-            title="Apply ControlNet Tile",
-        )
-        positive_ref = (cn_apply, 0)
-        negative_ref = (cn_apply, 1)
 
     detailer = _add_segs_detailer(
         g,
