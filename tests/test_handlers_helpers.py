@@ -1480,6 +1480,30 @@ def _pending_result_mock(
 
 
 @pytest.mark.asyncio
+async def test_postprocess_callback_toasts_an_unknown_kind():
+    """A `pp:` button from an older build of the bot must toast — without
+    the kind whitelist it fell through to the generic tail and ended in a
+    misleading red "post-processing failed"."""
+    query = AsyncMock()
+    query.data = "pp:some_old_kind:abc123"
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_user.id = 1
+
+    profile = ModelProfile(match=["fluffyfurry*"], display_name="x")
+    storage = _pending_result_mock(profile, "a fox")
+    context = _postprocess_context(storage, profile)
+
+    with patch("comfytelegram.handlers.post_process", new=AsyncMock()) as post_process_mock:
+        await postprocess_callback(update, context)
+
+    query.answer.assert_awaited_once_with(
+        "That button is from an older version of this bot.", show_alert=True
+    )
+    post_process_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_show_prompt_never_runs_a_tag_check():
     query = AsyncMock()
     query.data = f"pp:{SHOW_PROMPT_CALLBACK_KIND}:abc123"

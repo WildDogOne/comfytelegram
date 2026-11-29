@@ -753,6 +753,49 @@ _REDO_CALLBACK_KINDS = frozenset(
     }
 )
 
+#: Every `pp:` kind `postprocess_callback`'s dispatch understands — the
+#: three original keyboard kinds (the `POSTPROCESS_KEYBOARD_LABELS`/
+#: `POSTPROCESS_STATUS_LABELS` keys), every `*_CALLBACK_KIND` constant it
+#: branches on, and the paging/redo extras. A tap whose kind isn't in here
+#: (a button from an older build of this bot) gets a toast, instead of
+#: falling through to the generic `post_process()` tail and surfacing as a
+#: misleading red "post-processing failed".
+POSTPROCESS_CALLBACK_KINDS = frozenset(
+    {
+        *POSTPROCESS_KEYBOARD_LABELS,
+        *POSTPROCESS_STATUS_LABELS,
+        MORE_CALLBACK_KIND,
+        BACK_CALLBACK_KIND,
+        ANALYZE_ONLY_CALLBACK_KIND,
+        DEEP_ANALYZE_CALLBACK_KIND,
+        SHOW_PROMPT_CALLBACK_KIND,
+        ANALYZE_PROMPT_CALLBACK_KIND,
+        ARCHIVE_CALLBACK_KIND,
+        UPSCALE_CONFIRM_CALLBACK_KIND,
+        UPSCALE_CANCEL_CALLBACK_KIND,
+        UPSCALE_DEFAULTS_CALLBACK_KIND,
+        UPSCALE_CUSTOM_CALLBACK_KIND,
+        UPSCALE_PROMPT_CALLBACK_KIND,
+        HAND_AUTO_CALLBACK_KIND,
+        HAND_MANUAL_CALLBACK_KIND,
+        HAND_DRAW_CALLBACK_KIND,
+        FIX_DRAW_CALLBACK_KIND,
+        DETAIL_PROMPT_CALLBACK_KIND,
+        SWITCH_MODEL_CALLBACK_KIND,
+        LORA_SWITCH_CALLBACK_KIND,
+        KONTEXT_CALLBACK_KIND,
+        KONTEXT_WHOLE_CALLBACK_KIND,
+        KONTEXT_PAINT_CALLBACK_KIND,
+        BG_REMOVE_CALLBACK_KIND,
+        OUTLINE_CALLBACK_KIND,
+        *OUTLINE_WIDTH_CALLBACK_KINDS,
+        CROP_CALLBACK_KIND,
+        COPY_POSE_CALLBACK_KIND,
+        PAINT_REGIONS_CALLBACK_KIND,
+        *_REDO_CALLBACK_KINDS,
+    }
+)
+
 
 def _post_process_keyboard(result_id: str, page: int = 1) -> InlineKeyboardMarkup:
     """The keyboard attached to a generated/post-processed image, in two
@@ -4665,7 +4708,17 @@ async def postprocess_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if await reject_if_unauthorized_callback(query, user_id, settings):
         return
 
-    _, kind, result_id = query.data.split(":", 2)
+    parts = parse_callback_data(query.data, POSTPROCESS_CALLBACK_PREFIX, 3)
+    if parts is None:
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
+    kind, result_id = parts[1], parts[2]
+    if kind not in POSTPROCESS_CALLBACK_KINDS:
+        # a button from an older build of this bot — without this it would
+        # fall through to the generic tail and run through post_process()
+        # as an unknown kind, ending in a misleading red failure
+        await query.answer(STALE_KEYBOARD_TOAST, show_alert=True)
+        return
     storage: Storage = context.bot_data["storage"]
     pending = storage.get_pending_result(result_id)
     if pending is None:
