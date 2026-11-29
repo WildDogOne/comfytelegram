@@ -25,6 +25,15 @@ from typing import Any
 #: and `$$` aren't references.
 REFERENCE_RE = re.compile(r"(?<![\w$])\$([A-Za-z0-9_-]{1,32})")
 
+#: A line of 3+ dashes on its own (whitespace either side ignored) splits a
+#: prompt message into a positive block above and a negative block below —
+#: an alternative to prefixing every single negative tag with "-", which
+#: gets tedious for a whole block of them. Requires the dashes to have the
+#: line to themselves so it can't misfire on a mid-word hyphen or an
+#: em/en-dash used as punctuation. Shared by `handlers._split_negative_prompt`
+#: and `regional._split_negative_block`.
+NEGATIVE_BLOCK_SEP_RE = re.compile(r"^[ \t]*-{3,}[ \t]*$", re.MULTILINE)
+
 #: How many favorite names an unknown-reference error lists before pointing
 #: at `/favs` instead — the list can run to dozens.
 _MAX_LISTED_FAVORITES = 15

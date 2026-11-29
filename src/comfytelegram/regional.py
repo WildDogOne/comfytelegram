@@ -34,12 +34,12 @@ from dataclasses import dataclass, replace
 import numpy as np
 from PIL import Image
 
-from comfytelegram.prompt_refs import ReferenceExpander, UnknownReferenceError
+from comfytelegram.prompt_refs import (
+    NEGATIVE_BLOCK_SEP_RE,
+    ReferenceExpander,
+    UnknownReferenceError,
+)
 from comfytelegram.workflows import RegionSpec
-
-#: Same rule as `handlers._NEGATIVE_BLOCK_SEP_RE`: a line of 3+ dashes on
-#: its own splits positive from negative.
-_NEGATIVE_BLOCK_SEP_RE = re.compile(r"^[ \t]*-{3,}[ \t]*$", re.MULTILINE)
 
 #: A `[position]` tag at the start of a line, plus whatever follows it on
 #: that same line.
@@ -132,7 +132,7 @@ def parse_regional_prompt(text: str) -> RegionalPrompt:
     can't represent: no regions, an unknown or repeated position, an empty
     region, or mixing the column and row axes."""
     negative = ""
-    separator = _NEGATIVE_BLOCK_SEP_RE.search(text)
+    separator = NEGATIVE_BLOCK_SEP_RE.search(text)
     if separator:
         negative = text[separator.end() :].strip()
         text = text[: separator.start()]

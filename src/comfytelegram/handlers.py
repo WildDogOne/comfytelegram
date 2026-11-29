@@ -135,6 +135,7 @@ from comfytelegram.profiles import (
 )
 from comfytelegram.progress import Status, start_chat_status, start_reply_status
 from comfytelegram.prompt_refs import (
+    NEGATIVE_BLOCK_SEP_RE,
     ReferenceExpander,
     UnknownReferenceError,
     has_references,
@@ -3602,17 +3603,9 @@ async def _resolve_checkpoint_or_default(
 #: space-separated ("a cat -blurry -watermark") prompts work the same way.
 _NEGATIVE_TOKEN_RE = re.compile(r"(?<![^\s,])-([^\s,]+)")
 
-#: A line of 3+ dashes on its own (whitespace either side ignored) splits a
-#: prompt message into a positive block above and a negative block below —
-#: an alternative to prefixing every single negative tag with "-", which
-#: gets tedious for a whole block of them. Requires the dashes to have the
-#: line to themselves so it can't misfire on a mid-word hyphen or an
-#: em/en-dash used as punctuation.
-_NEGATIVE_BLOCK_SEP_RE = re.compile(r"^[ \t]*-{3,}[ \t]*$", re.MULTILINE)
-
 
 def _normalize_prompt_block(text: str) -> str:
-    """Turn one side of a `_NEGATIVE_BLOCK_SEP_RE`-split prompt — tags spread
+    """Turn one side of a `NEGATIVE_BLOCK_SEP_RE`-split prompt — tags spread
     across commas, newlines, or both — into a single comma-joined string."""
     parts = [part.strip() for part in re.split(r"[,\n]", text)]
     return join_nonempty(parts)
@@ -3620,7 +3613,7 @@ def _normalize_prompt_block(text: str) -> str:
 
 def _split_negative_prompt(text: str) -> tuple[str, str]:
     """Split a raw prompt message into `(positive, negative)`. A "---" line
-    (see `_NEGATIVE_BLOCK_SEP_RE`) takes priority — everything above it is
+    (see `NEGATIVE_BLOCK_SEP_RE`) takes priority — everything above it is
     positive, everything below is negative, letting a whole block of
     negative tags be written plainly instead of "-prefixed" one by one.
     Without one, falls back to pulling out individual "-token" negatives
@@ -3631,7 +3624,7 @@ def _split_negative_prompt(text: str) -> tuple[str, str]:
     `_normalize_prompt_block`) — for someone who prefers writing one tag
     per line (CRLF included; `message_text` already normalizes it to
     "\\n") over comma-separating them."""
-    block_match = _NEGATIVE_BLOCK_SEP_RE.search(text)
+    block_match = NEGATIVE_BLOCK_SEP_RE.search(text)
     if block_match:
         positive = _normalize_prompt_block(text[: block_match.start()])
         negative = _normalize_prompt_block(text[block_match.end() :])
@@ -6682,7 +6675,7 @@ async def _consume_awaiting_upscale_prompt(
     # A `---` block is a whole negative written out on purpose, so it replaces
     # the image's own; bare "-tag" tokens are shorthand and are appended to it
     # instead, exactly as they are when generating.
-    explicit_block = bool(_NEGATIVE_BLOCK_SEP_RE.search(raw))
+    explicit_block = bool(NEGATIVE_BLOCK_SEP_RE.search(raw))
     if not positive and not negative:
         # A bare "---" (or nothing readable left of it): treat as "keep the
         # original prompts" rather than conditioning the pass on nothing.
