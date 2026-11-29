@@ -807,7 +807,7 @@ async def test_post_process_hand_manual_requires_point_frac():
         checkpoint="ckpt.safetensors", positive_prompt="a fox", negative_prompt=""
     )
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         await post_process(client, "hand_manual", source, "source.png", params)
 
 
@@ -1072,7 +1072,7 @@ async def test_post_process_hand_drawn_requires_mask_bytes():
         checkpoint="ckpt.safetensors", positive_prompt="a fox", negative_prompt=""
     )
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         await post_process(client, "hand_drawn", source, "source.png", params)
 
 
@@ -1768,7 +1768,7 @@ async def test_post_process_fix_drawn_requires_mask_bytes():
         checkpoint="ckpt.safetensors", positive_prompt="a fox", negative_prompt=""
     )
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         await post_process(client, "fix_drawn", source, "source.png", params)
 
 

@@ -243,20 +243,23 @@ def _refresh_detailer_tunables(
     )
 
 
-def _detailer_cfg_steps_overrides(base: PostProcessBaseParams) -> dict[str, Any]:
+def _detailer_cfg_steps_overrides(
+    base: PostProcessBaseParams, denoise: float | None = None
+) -> dict[str, Any]:
     """The `replace()` kwargs a detailer-family dataclass (`FaceDetailerParams`/
     `HandDetailerParams`/`ManualHandDetailerParams`/`DrawnMaskHandDetailerParams`,
-    all sharing the same `cfg`/`steps` field names) should apply from
+    all sharing the same `cfg`/`steps`/`denoise` field names) should apply from
     `base`'s live-refreshed `detailer_cfg`/`detailer_steps` — empty (a no-op
-    `replace()`) for any left `None`. `denoise` isn't included here since
-    `"hand_drawn"` has its own one-shot override to fold in first (see
-    `post_process`'s `denoise` parameter); every other kind applies it the
-    same simple way right alongside these two."""
+    `replace()`) for any left `None`. `denoise` rides along here (also skipped
+    when `None`, leaving the dataclass' own default) so each kind passes its
+    already-resolved effective value in rather than repeating the merge block."""
     overrides: dict[str, Any] = {}
     if base.detailer_cfg is not None:
         overrides["cfg"] = base.detailer_cfg
     if base.detailer_steps is not None:
         overrides["steps"] = base.detailer_steps
+    if denoise is not None:
+        overrides["denoise"] = denoise
     return overrides
 
 
@@ -1375,6 +1378,15 @@ async def post_process(
     upload = await client.upload_image(source_image, filename=source_filename)
     uploaded_name = upload["name"]
 
+    # the two drawn-mask kinds upload their mask the same way — hoisted so
+    # the (byte-identical) upload + its required-arg check live in one place
+    mask_uploaded_name: str | None = None
+    if kind in ("hand_drawn", "fix_drawn"):
+        if mask_bytes is None:
+            raise ValueError(f"{kind} requires mask_bytes")
+        mask_upload = await client.upload_image(mask_bytes, filename=f"mask_{source_filename}")
+        mask_uploaded_name = mask_upload["name"]
+
     detection_node_id: str | None = None
     if kind == "upscale":
         upscale_params = UpscaleParams()
@@ -1386,47 +1398,45 @@ async def post_process(
             uploaded_name, base_params, TiledRefineParams()
         )
     elif kind == "face":
-        face_params = FaceDetailerParams()
-        overrides = _detailer_cfg_steps_overrides(base_params)
-        if base_params.detailer_denoise is not None:
-            overrides["denoise"] = base_params.detailer_denoise
-        face_params = replace(face_params, **overrides)
+        face_params = replace(
+            FaceDetailerParams(),
+            **_detailer_cfg_steps_overrides(base_params, base_params.detailer_denoise),
+        )
         prompt_graph, save_node_id, detection_node_id = build_face_detailer(
             uploaded_name, base_params, face_params
         )
     elif kind == "hand":
-        hand_params = HandDetailerParams()
-        overrides = _detailer_cfg_steps_overrides(base_params)
-        if base_params.detailer_denoise is not None:
-            overrides["denoise"] = base_params.detailer_denoise
-        hand_params = replace(hand_params, **overrides)
+        hand_params = replace(
+            HandDetailerParams(),
+            **_detailer_cfg_steps_overrides(base_params, base_params.detailer_denoise),
+        )
         prompt_graph, save_node_id, detection_node_id = build_hand_detailer(
             uploaded_name, base_params, hand_params
         )
     elif kind == "hand_manual":
-        assert point_frac is not None, "hand_manual requires point_frac"
+        if point_frac is None:
+            raise ValueError("hand_manual requires point_frac")
         image_size = Image.open(io.BytesIO(source_image)).size
         manual_params = (
             ManualHandDetailerParams()
             if box_size_frac is None
             else ManualHandDetailerParams(box_size_frac=box_size_frac)
         )
-        overrides = _detailer_cfg_steps_overrides(base_params)
-        if base_params.detailer_denoise is not None:
-            overrides["denoise"] = base_params.detailer_denoise
-        manual_params = replace(manual_params, **overrides)
+        manual_params = replace(
+            manual_params,
+            **_detailer_cfg_steps_overrides(base_params, base_params.detailer_denoise),
+        )
         prompt_graph, save_node_id = build_hand_detailer_manual(
             uploaded_name, base_params, manual_params, point_frac, image_size
         )
     elif kind == "hand_drawn":
-        assert mask_bytes is not None, "hand_drawn requires mask_bytes"
-        mask_upload = await client.upload_image(mask_bytes, filename=f"mask_{source_filename}")
-        drawn_hand_params = DrawnMaskHandDetailerParams()
-        overrides = _detailer_cfg_steps_overrides(base_params)
-        effective_denoise = denoise if denoise is not None else base_params.detailer_denoise
-        if effective_denoise is not None:
-            overrides["denoise"] = effective_denoise
-        drawn_hand_params = replace(drawn_hand_params, **overrides)
+        # the same resolver the "🎚️ Redo…" picker shows, so the denoise it
+        # displays and the one that runs can't drift apart (D-3)
+        effective_denoise = resolve_drawn_mask_denoise("hand_drawn", full_params, profiles, denoise)
+        drawn_hand_params = replace(
+            DrawnMaskHandDetailerParams(),
+            **_detailer_cfg_steps_overrides(base_params, effective_denoise),
+        )
         if not is_detail_prompt:
             enable_tile_controlnet = False
         elif tile_controlnet_override is not None:
@@ -1435,14 +1445,12 @@ async def post_process(
             enable_tile_controlnet = base_params.detail_prompt_tile_controlnet
         prompt_graph, save_node_id = build_hand_detailer_drawn_mask(
             uploaded_name,
-            mask_upload["name"],
+            mask_uploaded_name or "",
             base_params,
             drawn_hand_params,
             enable_tile_controlnet=enable_tile_controlnet,
         )
     elif kind == "fix_drawn":
-        assert mask_bytes is not None, "fix_drawn requires mask_bytes"
-        mask_upload = await client.upload_image(mask_bytes, filename=f"mask_{source_filename}")
         # Off the event loop: this decodes the source image and the mask
         # (both up to the original's full resolution) to work out the
         # inpaint geometry, real CPU work that would otherwise block every
@@ -1452,7 +1460,7 @@ async def post_process(
             _build_fix_drawn_post_process,
             base_params,
             uploaded_name,
-            mask_upload["name"],
+            mask_uploaded_name or "",
             source_image,
             mask_bytes,
             profiles,
