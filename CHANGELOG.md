@@ -272,6 +272,34 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   logs." — the generation itself had succeeded, and ~1 minute of GPU work
   was thrown away at the last step. (`python-telegram-bot` 22 removed its
   `auto_retry` option, so the retry is built in now.)
+- Post-processing buttons from an older build of the bot (and stale or
+  malformed button payloads anywhere: `/settings`, `/lora`, hand-grid,
+  LoRA-switch, "Generate Again"…) now answer with a "that button is from
+  an older version" toast instead of crashing the handler and surfacing a
+  red "something went wrong".
+- A ComfyUI job that fails or gets interrupted no longer hangs its chat
+  forever: the failure ends the wait immediately even when `/history`
+  records it without `completed`, an `execution_interrupted` event counts
+  as terminal, and the error text is the same "ComfyUI job <id> failed:
+  …" in both the websocket and the polling path. Related: the progress
+  watcher survived its own 5s fallback timeout — during a cold model load
+  (no websocket traffic for a while) it died, so progress updates went
+  quiet for the rest of the run; the watcher now keeps delivering events
+  after any amount of socket silence.
+- `/character savehouse x | y` shows the usage help instead of saving a
+  character called "house" — `save`/`delete` are matched as whole words
+  now, like `/fav`.
+- "➖" on a LoRA strength stops at 0 (and "➕" at 2.0) instead of storing
+  a negative strength; typed-in strengths outside 0–2 are rejected.
+- A custom `/settings` value outside a field's bounds ("steps 0", a
+  width of 8) is rejected with the reason instead of being stored and
+  queued to ComfyUI; the stepper clamps both ends now, not just the floor.
+- `/settings` "✏️ Custom value" edits the menu message in place after
+  accepting the value — it used to post two fresh messages per change.
+- Corrupt stored rows no longer take their whole feature down: a damaged
+  pending-result/generation-snapshot/params blob is logged and the row
+  reads as expired (or falls back to defaults on import), instead of the
+  command dying on a JSON error.
 
 ### Security
 
@@ -286,10 +314,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   on the editor pages.
 - inpaint_relay: the editor checks onnxruntime-web's files (script,
   `.mjs`, `.wasm`) against pinned SHA-384 hashes before running them.
-- inpaint_relay: `docker-compose.example.yml` now actually attaches its
-  security-headers middleware to the router; it was defined but unused.
-  Add the same `traefik.http.routers.inpaint-relay.middlewares` label to
-  an existing deployment.
+- inpaint_relay: corrected `docker-compose.example.yml` — it attached a
+  `inpaint-relay@docker` headers middleware that was never *defined*, and
+  Traefik drops a router with an undefined middleware outright (404, not
+  just missing headers). The label is gone; the 0.3.0 note claiming the
+  middleware "was defined but unused" had it backwards. Security headers
+  come from `server.py` itself either way.
+- inpaint_relay: caps the `POST /jobs` image/initial-mask parts (50MB)
+  and the embedding upload (10MB) with a 413 instead of buffering bodies
+  of any size in RAM, rejects an unknown job `mode` and an empty drawn
+  mask with a 400 instead of accepting them.
 
 ## 0.2.0 - 2026-10-06
 
