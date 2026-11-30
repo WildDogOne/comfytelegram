@@ -1972,6 +1972,8 @@ async def remove_background(
 #: compares `mask > value`, so the 0.5 `build_sticker_outline` puts on the
 #: subject before growing keeps exactly alpha >= 128 — and the soft cutout
 #: fringe below that level never grows, so it never asks for canvas.
+#: `_subject_bbox` calls the same level the cutout's *solid core*, so changing
+#: it retunes the sticker outline's padding and the crop's subject box together.
 _OUTLINE_GROWTH_ALPHA = 128
 
 
@@ -1989,6 +1991,13 @@ def _nearest_ratio_fit(min_w: int, min_h: int, width: int, height: int) -> tuple
         (fit for fit in (h_first, w_first) if fit[0] >= min_w and fit[1] >= min_h),
         key=lambda fit: fit[0] * fit[1],
     )
+
+
+def _alpha_bbox(alpha: Image.Image, threshold: int) -> tuple[int, int, int, int] | None:
+    """`getbbox` of an alpha band thresholded at `threshold` — lookup-table
+    `point` rather than a lambda: everything below the threshold becomes 0 and
+    `getbbox` then boxes the non-zero part."""
+    return alpha.point([0] * threshold + [255] * (256 - threshold)).getbbox()
 
 
 def _outline_padding(source: Image.Image, outline_px: int) -> tuple[int, int, int, int]:
@@ -2033,11 +2042,7 @@ def _outline_padding(source: Image.Image, outline_px: int) -> tuple[int, int, in
 
     A source with no pixel at the growth alpha gets no padding at all: nothing
     grows there, so there is nothing to make room for."""
-    bbox = (
-        source.getchannel("A")
-        .point([0] * _OUTLINE_GROWTH_ALPHA + [255] * (256 - _OUTLINE_GROWTH_ALPHA))
-        .getbbox()
-    )
+    bbox = _alpha_bbox(source.getchannel("A"), _OUTLINE_GROWTH_ALPHA)
     if bbox is None:
         return 0, 0, 0, 0
     _, kernel = sticker_outline_opening(outline_px)
@@ -2157,40 +2162,162 @@ async def add_sticker_outline(
 #: Alpha below this counts as empty when `crop_transparent_margins` looks for
 #: the subject. A cutout's antialiased edge trails off through low alpha
 #: values, and counting those as subject keeps a halo of dead canvas inside
-#: the crop — the one thing the button is supposed to remove.
+#: the crop — the one thing the button is supposed to remove. What counts as
+#: *subject* is `_subject_bbox`: this level, but only within `_CROP_FRINGE_MIN`
+#: /`_CROP_FRINGE_FRAC` of the solid core.
 CROP_ALPHA_THRESHOLD = 8
-#: Breathing room the crop keeps around the subject, as a share of the longer
-#: side of its bounding box. A flush crop cuts into that antialiased edge and
-#: leaves the subject pressed against the frame; 2% is enough for both while
-#: still cutting the empty space away.
-CROP_PADDING_FRACTION = 0.02
+#: Alpha that counts as *solid* subject, and the anchor the subject box is
+#: measured from. `build_bg_removal` hands BiRefNet's soft matte straight to
+#: `JoinImageWithAlpha`, with no threshold or cleanup, and that matte is never
+#: cleanly zero: an invisible haze of alpha ~10-60 sits over the whole frame
+#: and stray specks do too. Measured frame-wide at `CROP_ALPHA_THRESHOLD` that
+#: boxes in the haze rather than the subject — the crop keeps most of the
+#: frame, and once the aspect lock has to fit that inflated box it finds
+#: nothing to cut at all. The solid level is `_OUTLINE_GROWTH_ALPHA`, the same
+#: one the outline pass grows from, and well above what the haze usually
+#: reaches — a denser wash is inseparable from the subject and the ladder then
+#: falls back to the core.
+#: How far outside that solid core the low-alpha search reaches: soft edge
+#: fringe only ever sits next to the subject, haze and specks do not. A tail
+#: that stays inside it is kept whole at any alpha above the threshold; one
+#: that reaches past it is dropped entirely, not trimmed at the allowance —
+#: the box is anchored on a core *box*, so there is nothing to trim against.
+#: That cliff is the reason for the connected-component entry in TODO.
+_CROP_FRINGE_FRAC = 0.15
+_CROP_FRINGE_MIN = 32
+#: Alpha levels `_subject_bbox` re-measures at *inside* that window, loosest
+#: first, stopping at the first whose box does not press a window edge the
+#: canvas left room behind. Best-effort separation: it works while the residue
+#: is fainter than the subject's own edge, which is the usual case (haze at
+#: 10-60, edge at 40-120). Where the two alphas overlap — haze at 40 over an
+#: edge at 40 — no threshold separates them and the edge is lost with the haze;
+#: `_CROP_FRINGE_FRAC` then keeps the loss to one fringe-width.
+_CROP_ALPHA_LEVELS = (CROP_ALPHA_THRESHOLD, 32, 64)
+
+
+def _subject_bbox(rgba: Image.Image) -> tuple[int, int, int, int] | None:
+    """The subject's bounding box for `crop_transparent_margins`: the pixels at
+    `CROP_ALPHA_THRESHOLD` around the solid core (`_alpha_bbox` at
+    `_OUTLINE_GROWTH_ALPHA`), ignoring anything further from that core than the
+    fringe allowance.
+
+    The frame-wide low-alpha box alone is not usable: BiRefNet's matte is never
+    cleanly zero, so an invisible haze of alpha ~10-60 covers the whole frame
+    and stray specks sit in it too. Boxed in, that haze *is* the subject — the
+    crop keeps most of the frame, and once the aspect lock has to fit that
+    inflated box it finds nothing to cut at all. So the core anchors a window
+    (`_CROP_FRINGE_FRAC` of its longer side, never less than `_CROP_FRINGE_MIN`):
+    a low-alpha box that stays inside it is the subject, and one that sticks out
+    is re-measured inside it.
+
+    Re-measuring tightens the alpha level only as far as the contamination
+    forces, judged by whether the box *presses* an edge the window still had
+    room behind (an edge the canvas itself clamps is the subject legitimately
+    reaching it): haze at alpha 10 next to a fringe at 40 falls to 32 and keeps
+    the fringe, while a clean cutout never leaves the first level. What it does
+    *not* do is trim a long soft tail at the allowance — a tail reaching past
+    the window presses it at every level and the core is all that is left, so
+    the whole tail goes. Anchoring on a box gives nothing to trim against; the
+    connected-component entry in TODO is the way to fix that properly.
+
+    One further limit, from the same box anchor: a *solid* speck, at or above
+    the core level, widens the core and the window with it, so only specks
+    below that level get filtered.
+
+    A subject with no solid pixel at all keeps the plain low-alpha box: there is
+    no core to anchor a window on."""
+    alpha = rgba.getchannel("A")
+    loose = _alpha_bbox(alpha, CROP_ALPHA_THRESHOLD)
+    if loose is None:
+        return None
+    solid = _alpha_bbox(alpha, _OUTLINE_GROWTH_ALPHA)
+    if solid is None:
+        return loose
+    allowance = max(
+        _CROP_FRINGE_MIN,
+        round(_CROP_FRINGE_FRAC * max(solid[2] - solid[0], solid[3] - solid[1])),
+    )
+    window = (
+        max(0, solid[0] - allowance),
+        max(0, solid[1] - allowance),
+        min(rgba.width, solid[2] + allowance),
+        min(rgba.height, solid[3] + allowance),
+    )
+    if (
+        window[0] <= loose[0]
+        and window[1] <= loose[1]
+        and window[2] >= loose[2]
+        and window[3] >= loose[3]
+    ):
+        return loose
+    clipped = alpha.crop(window)
+    width, height = clipped.size
+
+    def presses(box: tuple[int, int, int, int]) -> bool:
+        """True when the box reaches a window edge that is not the canvas edge —
+        i.e. something at this level sits in the allowance's spare room. Haze
+        and specks do that from everywhere; a subject's own edge does it only
+        by reaching *past* the allowance, which is the cliff above."""
+        return (
+            (window[0] > 0 and box[0] == 0)
+            or (window[1] > 0 and box[1] == 0)
+            or (window[2] < rgba.width and box[2] == width)
+            or (window[3] < rgba.height and box[3] == height)
+        )
+
+    for level in _CROP_ALPHA_LEVELS:
+        box = _alpha_bbox(clipped, level)
+        if box is not None and not presses(box):
+            return (
+                box[0] + window[0],
+                box[1] + window[1],
+                box[2] + window[0],
+                box[3] + window[1],
+            )
+    return solid  # haze at or above every ladder level: the core is all that
+    # survives the ladder, and the only box still guaranteed to be subject
 
 
 def _aspect_locked_crop_box(
     size: tuple[int, int], bbox: tuple[int, int, int, int] | None
 ) -> tuple[int, int, int, int] | None:
     """The crop box for `crop_transparent_margins`: `bbox` (the subject's
-    bounding box) padded by `CROP_PADDING_FRACTION` and then grown along its
-    roomier axis until it has the *source image's* aspect ratio, kept centred
-    on the subject and clamped inside the canvas. Returns None when there is
-    nothing to cut: no subject at all, or an aspect-locked box that already
-    is the whole canvas.
+    bounding box) grown along its roomier axis until it has the *source
+    image's* aspect ratio, kept centred on the subject and clamped inside the
+    canvas. Returns None when there is nothing to cut: no subject at all, or an
+    aspect-locked box that already is the whole canvas.
+
+    Flush on purpose: the box ends on the subject's outermost pixel that counts
+    at `CROP_ALPHA_THRESHOLD`, with no breathing room around it. Anything
+    fainter than that threshold is empty canvas, so on the loose path nothing
+    visible is cut; when `_subject_bbox` had to tighten its alpha level because
+    of haze, the flush edge sits at that higher level and the faintest fringe
+    there is cut with the haze (see `_CROP_ALPHA_LEVELS`). A percentage margin
+    used to be added here — 2% of the bbox's longer side on every edge — and it
+    was strictly harmful: it re-adds the dead border the button exists to
+    remove, which then shrinks the subject again inside the 512px Telegram
+    square (on a real 4096² sticker the flush box renders that subject at
+    492px; the padded box would have rendered it at 482px — and its padding
+    exceeded the canvas, so that crop never even happened), and it inflates
+    the box past the canvas for a subject that
+    already nearly spans it, which is the normal state after ⭕
+    Outline, so the button answered "nothing to crop" on images with visible
+    margin on all four sides.
 
     Growing rather than shrinking is what makes the box fit: the canvas has
     the target ratio, so a box with that ratio fits whenever its other side
     does — `bbox_h <= height` implies `bbox_h * width / height <= width`,
     which is why the rounding below can never overshoot the canvas (and can
-    never go under the padded bbox either, since that one is strictly
-    narrower in this ratio). Round-half-up rather than floor: the grown axis
-    is exact either way, but a floor leaves the *other* axis off by up to
-    `width/height` px on an extreme bbox (a 1px-tall subject in a 16:9 canvas
-    measures 1.44px of drift), and rounding halves that worst case."""
+    never cut into the bbox either: the grown axis only ever gets larger, and
+    when neither branch runs the bbox already has the exact ratio).
+    Round-half-up rather than floor: the grown axis is exact either way, but a
+    floor leaves the *other* axis off by up to `width/height` px on an extreme
+    bbox (a 1px-tall subject in a 16:9 canvas measures 1.44px of drift), and
+    rounding halves that worst case."""
     width, height = size
     if bbox is None:
         return None
-    pad = max(2, round(CROP_PADDING_FRACTION * max(bbox[2] - bbox[0], bbox[3] - bbox[1])))
-    left, top = max(0, bbox[0] - pad), max(0, bbox[1] - pad)
-    right, bottom = min(width, bbox[2] + pad), min(height, bbox[3] + pad)
+    left, top, right, bottom = bbox
     box_w, box_h = right - left, bottom - top
     if box_w * height < box_h * width:
         box_w = (box_h * width + height // 2) // height
@@ -2219,29 +2346,29 @@ def crop_transparent_margins(
     Deliberately not a ComfyUI pass: trimming a known alpha channel is
     geometry, not inference, so this runs locally in Pillow — no upload, no
     queue, no model, and it works on any transparent result (a bare cutout,
-    an outlined sticker, an uploaded PNG). The bounding box comes from the
-    alpha channel thresholded at `CROP_ALPHA_THRESHOLD`; the box is then made
-    aspect-locked to the source (see `_aspect_locked_crop_box`), which is the
-    whole point: the free-form alpha bbox would change the ratio and give the
-    next pass a different shape to work on.
+    an outlined sticker, an uploaded PNG). The bounding box comes from
+    `_subject_bbox` — the alpha channel at `CROP_ALPHA_THRESHOLD`, anchored on
+    the solid core so BiRefNet's haze can't box in the whole frame; the box is
+    then made aspect-locked to the source (see `_aspect_locked_crop_box`),
+    which is the whole point: the free-form alpha bbox would change the ratio
+    and give the next pass a different shape to work on. The box is flush with
+    the subject — no margin around it — because that margin is exactly the dead
+    canvas this button is tapped to remove, and it costs the subject size again
+    in the 512px Telegram square.
 
     Returns None when there is nothing to cut — an image that is fully
-    transparent, or a subject that already fills the frame — so the caller
-    can say so instead of sending a copy of the same image back.
+    transparent, or a subject that already fills the frame. The second case
+    includes a subject that merely *spans* the frame along one axis: the box
+    has to keep the source's ratio, so 200px of visible slack on the other
+    axis still leaves nothing cuttable. The caller says so instead of sending
+    a copy of the same image back.
     `handlers._run_crop_and_send` renames the result to a
     `TELEGRAM_ONLY_FILENAME_PREFIX` name: unlike the other two passes nothing
     was ever written to ComfyUI's output folder, so Telegram's copy is the
     only one a follow-up tap can read."""
     with Image.open(io.BytesIO(source_image)) as im:
         rgba = im.convert("RGBA")
-        # lookup-table `point` rather than a lambda: everything below the
-        # threshold becomes 0, `getbbox` then boxes the non-zero part
-        bbox = (
-            rgba.getchannel("A")
-            .point([0] * CROP_ALPHA_THRESHOLD + [255] * (256 - CROP_ALPHA_THRESHOLD))
-            .getbbox()
-        )
-        box = _aspect_locked_crop_box(rgba.size, bbox)
+        box = _aspect_locked_crop_box(rgba.size, _subject_bbox(rgba))
         if box is None:
             return None
         cropped = rgba.crop(box)
@@ -2251,6 +2378,37 @@ def crop_transparent_margins(
         [(buf.getvalue(), f"cropped_{source_filename}")], full_params, kind="crop", graph={}
     )[0]
     return GeneratedImage(data=data, filename=filename, full_params=full_params)
+
+
+def crop_block_reason(source_image: bytes) -> Literal["empty", "tight"]:
+    """Which dead end `crop_transparent_margins` hit when it returned None —
+    nothing in the image but residue, or content the aspect lock can no longer
+    frame — so the button can say *why* rather than guess. Only for the reply
+    text: the crop answers both with None, and telling them apart needs a
+    decode the crop already threw away.
+
+    A solid core (alpha >= `_OUTLINE_GROWTH_ALPHA`, the level `_subject_bbox`
+    anchors on) means there is a subject, so the lock is what ran out of room.
+    Without one the question is whether the low-alpha content is a subject at
+    all, and the only signal available is shape: BiRefNet's residue — faint or
+    dense, the ladder cannot tell those apart from here — washes over the whole
+    frame, while a wholly soft subject usually has an edge somewhere inside it.
+    So a box covering the frame is residue, and a box with canvas left outside
+    it is a subject the lock cannot tighten. A soft subject that itself reaches
+    all four edges is indistinguishable from residue and gets called residue:
+    the shape signal runs out, and "nothing to frame" is the safer thing to say
+    about a wash than "that fills the frame" about an empty frame."""
+    with Image.open(io.BytesIO(source_image)) as im:
+        rgba = im.convert("RGBA")
+        box = _subject_bbox(rgba)
+        if box is None:
+            return "empty"
+        if _alpha_bbox(rgba.getchannel("A"), _OUTLINE_GROWTH_ALPHA) is not None:
+            return "tight"
+        covers_frame = (
+            box[0] == 0 and box[1] == 0 and box[2] >= rgba.width and box[3] >= rgba.height
+        )
+        return "empty" if covers_frame else "tight"
 
 
 async def repeat(

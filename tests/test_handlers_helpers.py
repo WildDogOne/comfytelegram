@@ -4753,7 +4753,7 @@ async def test_crop_tap_crops_locally_and_its_row_points_at_telegrams_copy():
     query.message.reply_sticker.assert_awaited_once()
     query.message.reply_document.assert_awaited_once()
     document = query.message.reply_document.await_args.kwargs["document"]
-    assert Image.open(io.BytesIO(document.getvalue())).size == (556, 313)
+    assert Image.open(io.BytesIO(document.getvalue())).size == (535, 301)
     stored_filename = context.bot_data["storage"].store_pending_result.call_args.args[3]
     assert stored_filename.startswith(TELEGRAM_ONLY_FILENAME_PREFIX)
 

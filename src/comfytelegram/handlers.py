@@ -70,6 +70,7 @@ from comfytelegram.generation import (
     GeneratedImage,
     add_sticker_outline,
     apply_region_loras,
+    crop_block_reason,
     crop_transparent_margins,
     detect_people,
     generate,
@@ -7235,8 +7236,15 @@ async def _run_crop_and_send(
         await status_message.edit_text("Crop failed with an unexpected error.")
         return
     if cropped is None:
+        # two different dead ends answer with the same None: nothing in the
+        # image to frame at all (a cutout where BiRefNet found no subject), and
+        # a subject the aspect lock cannot frame any tighter
+        reason = await asyncio.to_thread(crop_block_reason, source_bytes)
         await status_message.edit_text(
-            "🔲 Nothing to crop — no empty transparent space left to cut at this aspect ratio."
+            "🔲 Nothing to crop — there is nothing in this image to frame."
+            if reason == "empty"
+            else "🔲 Nothing to crop — the subject already fills the frame at this aspect "
+            "ratio; getting any tighter would mean changing the ratio."
         )
         return
 

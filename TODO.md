@@ -22,6 +22,22 @@
     checkpoint — it's just prompt text through `CLIPTextEncode`; a model
     profile's `positive_prompt_prefix` could carry DSL conventions.
 
+- **Connected-component subject box for "🔲 Crop"**
+  (`generation._subject_bbox`): the crop boxes the subject as the *bbox* of
+  alpha ≥ 128 grown by a 15% fringe allowance, which filters BiRefNet's
+  low-alpha haze and any speck below that level, but **not** a solid
+  (alpha ≥ 128) speck detached from the subject — it widens the core and the
+  window with it, so the crop follows it (measured: a 20×20 alpha-200 block in
+  the corner moves a 535×301 crop out to 1180×664). The clean fix is the bbox
+  of the *largest connected component* of the solid mask instead of the bbox of
+  all of it, which would also remove the allowance cliff for soft tails longer
+  than 15% of the subject (fur/fluff mattes trail off for tens of px).
+  Blocker: no scipy in the deps (`numpy`/`pillow` only) — `scipy.ndimage.label`
+  is the three-line version. Without it, both cheap alternatives were tried and
+  are worse: PIL `MinFilter` erosion does shrink specks but eats thin subject
+  parts (a 20px-wide ear disappears at radius 12), and trimming rows/columns by
+  their solid coverage cuts tapered subjects (a triangle loses its tip).
+
 
 
 Ideas and follow-ups that were discussed but not built yet. When something

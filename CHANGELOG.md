@@ -68,12 +68,14 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   subject, so the sticker isn't mostly air. Keeps the image's aspect ratio —
   the subject's bounding box is grown to the source's ratio rather than the
   picture being cropped to the subject's shape, so the result still fits
-  everything downstream. A small margin (2% of the subject) is kept so the
-  soft edge isn't cut off, faint alpha halos from the cutout don't hold the
-  crop open, and the subject stays where it was in the frame. Works on any
+  everything downstream. The box is flush with the subject — no margin around
+  it — so the sticker gets as big as the source allows; faint alpha halos from
+  the cutout don't hold the crop open, and the subject stays where it was in
+  the frame. Works on any
   transparent result, including ⭕ Outline's own output, and it's pure
   geometry — no ComfyUI queue, no model, no extra file to stage. Says so when
-  there's nothing to cut (a subject that already fills the frame).
+  there's nothing to cut, and which kind: nothing in the image but the
+  cutout's residue, or content that already fills the frame at this ratio.
 
 - **"🔍 Upscale 4x" → ✏️ Prompt**: upscale with your own prompt instead of
   the one the image was generated with. Tapping it first replies with a
@@ -303,6 +305,44 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **"🔲 Crop" found nothing to crop on cutouts that had plenty to cut**:
+  `build_bg_removal` joins BiRefNet's soft matte straight through, with
+  nothing thresholding it, so every cutout carries an invisible haze of alpha
+  ~10-60 over the whole frame plus the odd stray speck. The crop boxed the
+  subject off its alpha at 8 — frame-wide, so it boxed in the *haze*: the
+  result kept most of the frame, and once the aspect lock had to fit that
+  inflated box the button reported "nothing to crop" on an image with visible
+  margin on all four sides. The subject box is now anchored on the solid core
+  (alpha ≥ 128 — the level the outline pass grows from) grown by a fringe
+  allowance of 15% of its longer side: an alpha-8 box that stays inside that
+  window is the subject, and one that sticks out is re-measured *inside* it,
+  tightening its alpha level only as far as the haze forces. So haze is shed
+  while the subject's own antialiased edge is kept whole — a faint alpha-20
+  edge survives as long as the haze is fainter than it is, which is the usual
+  case; where the two alphas overlap, no threshold separates them and the edge
+  goes with the haze. "Nothing to crop"
+  now also says *why*: a frame with nothing in it, or a subject the aspect
+  lock can't frame any tighter. Known limit: a speck at *solid* alpha, far
+  from the subject, still widens the box (nothing here labels connected
+  regions — noted in TODO).
+- **"🔲 Crop" left a 2% margin around what it cut, and on an outlined sticker
+  it refused to cut at all**: `_aspect_locked_crop_box` padded the subject box
+  by `CROP_PADDING_FRACTION` (2% of its longer side) on every edge before
+  locking it to the source ratio. Two harms: the padding re-adds the dead
+  transparent border the button exists to remove, which then shrinks the
+  subject again inside the 512px Telegram square (on a real 4096² sticker the
+  flush box renders the subject at 492px where the padded one would have
+  rendered it at 482px — and the padded box never got that far, see below),
+  and it inflates the
+  box past the canvas whenever the subject already nearly spans a frame —
+  which is the *normal* state after ⭕ Outline, since that pass pads exactly
+  the shortfall. Live failure: a 4096² sticker whose silhouette spanned 4009
+  of 4096 vertically, with ~100px of visible margin left and right, got
+  "nothing to crop" — the padding wanted 80px of slack top and bottom and
+  there were 44 and 43. The crop is now flush: the box ends on the subject's
+  outermost pixel that counts at `CROP_ALPHA_THRESHOLD`, and that same file
+  crops to 4009². Nothing visible is lost on the normal path, because
+  everything fainter than that threshold already counted as empty canvas.
 - Finished images no longer vanish when Telegram has a bad minute: every
   Bot API request is now retried up to 3 times with backoff when Telegram
   answers with a 5xx or the connection drops. Live failure: a completed

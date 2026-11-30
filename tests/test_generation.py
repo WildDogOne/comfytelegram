@@ -2566,24 +2566,26 @@ def _crop_params() -> GenerationParams:
 def test_crop_transparent_margins_cuts_the_canvas_but_not_the_ratio():
     """The whole point of the button: the empty border goes away, the source's
     aspect ratio stays. A square subject in a 16:9 frame has to grow its box
-    sideways rather than shrink it — measured: bbox (400,300,701,601), 6px of
-    padding (2% of the 301px side), grown from 313x313 to 16:9 = 556x313."""
+    sideways rather than shrink it — measured: bbox (400,300,701,601), flush,
+    grown from 301x301 to 16:9 = 535x301."""
     result = generation.crop_transparent_margins(
         _cutout_png(1600, 900, (400, 300, 700, 600)), "cut.png", _crop_params()
     )
 
     assert result is not None
     image = Image.open(io.BytesIO(result.data))
-    assert image.size == (556, 313)
+    assert image.size == (535, 301)
     assert abs(image.width / image.height - 1600 / 900) < 0.01
     assert image.width < 1600 and image.height < 900
     assert image.mode == "RGBA"
 
 
-def test_crop_transparent_margins_keeps_the_subject_centred_and_off_the_edge():
-    """The box is centred on the subject, and the padding keeps its antialiased
-    edge from being cut off — flush against the frame is what a sticker looks
-    bad with."""
+def test_crop_transparent_margins_cuts_flush_and_keeps_the_subject_centred():
+    """No breathing room around the subject: the box ends on its outermost
+    pixel, flush on the axis the ratio locks, with the leftover canvas split
+    evenly on the other axis. A percentage margin here re-adds the dead border
+    the button exists to remove and shrinks the subject again in the 512px
+    Telegram square, so flush is the behaviour, not an oversight."""
     result = generation.crop_transparent_margins(
         _cutout_png(1600, 900, (400, 300, 700, 600)), "cut.png", _crop_params()
     )
@@ -2591,10 +2593,10 @@ def test_crop_transparent_margins_keeps_the_subject_centred_and_off_the_edge():
 
     image = Image.open(io.BytesIO(result.data))
     bbox = image.getchannel("A").getbbox()
-    assert bbox == (128, 6, 429, 307)
-    assert all(
-        margin >= 2 for margin in (bbox[0], bbox[1], image.width - bbox[2], image.height - bbox[3])
-    )
+    assert bbox == (117, 0, 418, 301)
+    # flush on the binding axis, and the slack on the other axis is symmetric
+    assert bbox[1] == 0 and bbox[3] == image.height
+    assert bbox[0] == image.width - bbox[2]
     # centred: the subject's centre and the canvas' centre agree to a pixel
     assert abs((bbox[0] + bbox[2]) / 2 - image.width / 2) <= 1
     assert abs((bbox[1] + bbox[3]) / 2 - image.height / 2) <= 1
@@ -2611,7 +2613,254 @@ def test_crop_transparent_margins_ignores_a_faint_alpha_halo():
     )
 
     assert with_halo is not None
-    assert Image.open(io.BytesIO(with_halo.data)).size == (556, 313)
+    assert Image.open(io.BytesIO(with_halo.data)).size == (535, 301)
+
+
+def _soft_cutout_png(
+    size: tuple[int, int],
+    box: tuple[int, int, int, int],
+    fringe: tuple[int, int, int, int] | None = None,
+    *,
+    fringe_alpha: int = 40,
+    subject_alpha: int = 255,
+    haze: int = 0,
+    specks: tuple[tuple[tuple[int, int, int, int], int], ...] = (),
+) -> bytes:
+    """A cutout the way BiRefNet actually leaves one — `build_bg_removal` joins
+    its soft matte through unthresholded: `fringe` is a low-alpha ring around
+    the solid subject, `haze` an invisible low alpha over the whole frame, and
+    `specks` a sequence of `(box, alpha)` elsewhere in it. `ImageDraw` writes
+    pixels rather than compositing them, so the fringe goes down first and the
+    subject is painted over its middle: what survives is the ring."""
+    from PIL import ImageDraw
+
+    im = Image.new("RGBA", size, (255, 0, 0, haze) if haze else (0, 0, 0, 0))
+    draw = ImageDraw.Draw(im)
+    if fringe is not None:
+        draw.rectangle(fringe, fill=(255, 0, 0, fringe_alpha))
+    draw.rectangle(box, fill=(255, 0, 0, subject_alpha))
+    for speck, alpha in specks:
+        draw.rectangle(speck, fill=(255, 255, 255, alpha))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _crop_size(image: bytes) -> tuple[int, int] | None:
+    """The size "🔲 Crop" would produce, None for its 'nothing to cut' answer."""
+    result = generation.crop_transparent_margins(image, "cut.png", _crop_params())
+    return None if result is None else Image.open(io.BytesIO(result.data)).size
+
+
+def test_crop_transparent_margins_ignores_birefnet_haze_and_specks():
+    """BiRefNet's matte is never cleanly zero, and nothing in the graph
+    thresholds it: every cutout carries an invisible haze of alpha ~10-60 over
+    the whole frame, plus the odd stray speck. That is *above*
+    `CROP_ALPHA_THRESHOLD`, so the frame-wide box is the haze rather than the
+    subject — the crop kept most of the frame, and once the aspect lock had to
+    fit that inflated box the button reported "nothing to crop" on an image with
+    visible margin on all four sides. The box is anchored on the solid core
+    instead, so the crop is as tight as on a clean cutout."""
+    clean = _crop_size(_cutout_png(1600, 900, (400, 300, 700, 600)))
+    hazy = _crop_size(_soft_cutout_png((1600, 900), (400, 300, 700, 600), haze=10))
+    specked = _crop_size(
+        _soft_cutout_png(
+            (1600, 900),
+            (400, 300, 700, 600),
+            specks=(((20, 20, 40, 40), 30), ((1560, 860, 1580, 880), 30)),
+        )
+    )
+
+    assert clean == (535, 301)
+    assert hazy == clean
+    assert specked == clean
+
+
+def test_crop_transparent_margins_keeps_the_subjects_own_soft_edge():
+    """Anchoring on the core must not mean cropping to it: an antialiased edge
+    right at the subject — alpha 40 here, above the crop threshold and well
+    below solid — stays in the crop even while haze covers the rest of the
+    frame. The window is applied spatially, and the alpha level inside it only
+    tightens as far as the haze forces."""
+    assert _crop_size(
+        _soft_cutout_png((1600, 900), (400, 300, 700, 600), fringe=(380, 280, 720, 620), haze=10)
+    ) == (606, 341)
+
+
+def test_crop_transparent_margins_keeps_a_faint_edge_within_the_allowance():
+    """A fainter edge (alpha 20, below the ladder's 32) inside the fringe
+    allowance is still the subject — and one far-away speck must not be what
+    forces the stricter level and drops it."""
+    faint = _crop_size(
+        _soft_cutout_png(
+            (1600, 900),
+            (400, 300, 700, 600),
+            fringe=(360, 260, 740, 640),
+            fringe_alpha=20,
+        )
+    )
+    faint_and_specked = _crop_size(
+        _soft_cutout_png(
+            (1600, 900),
+            (400, 300, 700, 600),
+            fringe=(380, 280, 720, 620),
+            fringe_alpha=20,
+            specks=(((1500, 800, 1502, 802), 9),),
+        )
+    )
+
+    assert faint == (677, 381)
+    assert faint_and_specked == (606, 341)
+
+
+def test_crop_transparent_margins_cuts_a_soft_edge_past_the_allowance():
+    """The allowance is how much of a soft tail still counts as the subject: a
+    tail reaching past it presses the window at every alpha level, so the core
+    allowance, so the core
+    is all that survives and the *whole* tail goes — not just the part past the
+    allowance, because a box anchored on a box has nothing to trim against.
+    That cliff is what the connected-component entry in TODO exists to remove,
+    and it sits right at the allowance: a tail 45px out (the allowance itself)
+    is kept and costs nothing, a tail 60px out costs all 60px."""
+    assert _crop_size(
+        _soft_cutout_png(
+            (1600, 900),
+            (400, 300, 700, 600),
+            fringe=(340, 240, 760, 660),
+            fringe_alpha=20,
+        )
+    ) == (535, 301)
+    assert _crop_size(
+        _soft_cutout_png(
+            (1600, 900),
+            (400, 300, 700, 600),
+            fringe=(355, 255, 745, 645),
+            fringe_alpha=20,
+        )
+    ) == (695, 391)
+
+
+def test_crop_transparent_margins_keeps_a_subject_at_the_canvas_edge():
+    """A soft edge that legitimately runs to the canvas border is not
+    contamination: a window edge that *is* the canvas edge cannot be pressed,
+    so the alpha level stays loose and the edge survives the haze."""
+    assert _crop_size(
+        _soft_cutout_png((1600, 900), (40, 300, 340, 600), (0, 260, 340, 640), haze=10)
+    ) == (677, 381)
+
+
+def test_crop_transparent_margins_falls_back_to_the_core_under_dense_haze():
+    """Haze at or above every level of the ladder presses the window at all of
+    them, so the core is the only box left that is certainly subject: the crop
+    tightens to it rather than following the haze out to the window's edge."""
+    assert _crop_size(_soft_cutout_png((1600, 900), (400, 300, 700, 600), haze=100)) == (535, 301)
+    # and the same when the ladder *lands* on its strictest level rather than
+    # falling through it: haze at 50 is visible to levels 8 and 32 — that is
+    # what makes it press them — and at 64 it disappears along with the edge at
+    # 40, which is too faint to survive that level either, so the core is left
+    assert _crop_size(
+        _soft_cutout_png(
+            (1600, 900), (400, 300, 700, 600), (380, 280, 720, 620), fringe_alpha=40, haze=50
+        )
+    ) == (535, 301)
+
+
+def test_crop_transparent_margins_cuts_a_sticker_that_spans_one_axis():
+    """The real failure, from a comfytelegram_sticker_ output: an outlined
+    sticker is binary-alpha and ⭕ Outline pads exactly the shortfall, so the
+    silhouette ends up nearly flush along one axis — the user's file spanned
+    4009 of 4096 vertically with ~100px of visible margin left and right. The
+    2% margin this used to add around the subject (80px there) pushed the box
+    past the canvas, so the button answered "nothing to crop" on an image with
+    margin on all four sides. Flush, the box is the subject's own extent grown
+    to the source ratio, and it cuts."""
+    cropped = generation.crop_transparent_margins(
+        _soft_cutout_png((1024, 1024), (95, 44, 952, 1012)), "sticker.png", _crop_params()
+    )
+    assert cropped is not None
+
+    image = Image.open(io.BytesIO(cropped.data))
+    assert image.size == (969, 969)
+    bbox = image.getchannel("A").getbbox()
+    assert bbox == (56, 0, 914, 969)  # flush top and bottom, slack split sideways
+    assert abs(bbox[0] - (image.width - bbox[2])) <= 1
+
+
+def test_crop_transparent_margins_without_a_solid_core_falls_back():
+    """A subject that never reaches the solid level (a wholly soft cutout, or a
+    BiRefNet run that found nothing but haze) has no core to anchor a window on,
+    so it keeps the plain low-alpha box: the fix changes nothing there rather
+    than inventing a subject."""
+    soft_only = _soft_cutout_png((1600, 900), (400, 300, 700, 600), subject_alpha=60, haze=10)
+    with Image.open(io.BytesIO(soft_only)) as im:
+        anchored = generation._subject_bbox(im.convert("RGBA"))
+
+    assert anchored == (0, 0, 1600, 900)  # the frame-wide box, as before
+    assert _crop_size(soft_only) is None
+
+
+@pytest.mark.parametrize(
+    "image, expected",
+    [
+        # nothing above the crop threshold anywhere
+        (_cutout_png(1600, 900, None), "empty"),
+        # BiRefNet found no subject and left its haze: that boxes as the whole
+        # canvas, but it is residue, not a subject filling the frame
+        (
+            _soft_cutout_png((1600, 900), (400, 300, 700, 600), subject_alpha=60, haze=10),
+            "empty",
+        ),
+        # the same verdict for a wash too dense for the alpha ladder to shed:
+        # no core anywhere and content over every edge is residue either way
+        (_cutout_png(1600, 900, None, extra=((0, 0, 1599, 899), 100)), "empty"),
+        # a wholly soft subject that still has an edge inside the frame is a
+        # subject, and it is the lock that ran out of room
+        (
+            _soft_cutout_png((1600, 900), (600, 0, 1000, 899), subject_alpha=40),
+            "tight",
+        ),
+        # a subject the aspect lock cannot frame any tighter
+        (_cutout_png(1600, 900, (0, 0, 1599, 899)), "tight"),
+    ],
+)
+def test_crop_block_reason_names_the_dead_end(image, expected):
+    """The two None answers get different replies, so which one it is has to be
+    right: 'nothing to frame' on an image with a subject in it is as wrong as
+    'fills the frame' on an empty one."""
+    assert generation.crop_block_reason(image) == expected
+
+
+@pytest.mark.parametrize(
+    "box, fringe, specks, expected",
+    [
+        # a 1px core (`ImageDraw.rectangle` corners are inclusive): the
+        # allowance falls back to its floor rather than to 0
+        ((800, 450, 800, 450), None, (), (800, 450, 801, 451)),
+        # core flush with the canvas edge: the window clamps, it does not invert
+        ((0, 300, 299, 599), None, (), (0, 300, 300, 600)),
+        # a core covering the frame: no spare room to judge against, box as is
+        ((0, 0, 1599, 899), None, (), (0, 0, 1600, 900)),
+        # haze over everything but a core: the core's ring is the subject
+        ((400, 300, 700, 600), (380, 280, 720, 620), (), (380, 280, 721, 621)),
+        # known limit, pinned: a speck at *solid* alpha counts as core, so it
+        # widens the box — see the TODO about a connected-component box
+        (
+            (400, 300, 700, 600),
+            None,
+            (((1560, 860, 1579, 879), 200),),
+            (400, 300, 1580, 880),
+        ),
+    ],
+)
+def test_subject_bbox_anchors_on_the_core(box, fringe, specks, expected):
+    image = _soft_cutout_png((1600, 900), box, fringe, haze=10, specks=specks)
+    with Image.open(io.BytesIO(image)) as im:
+        assert generation._subject_bbox(im.convert("RGBA")) == expected
+
+
+def test_subject_bbox_is_none_without_any_alpha():
+    with Image.open(io.BytesIO(_cutout_png(1600, 900, None))) as im:
+        assert generation._subject_bbox(im.convert("RGBA")) is None
 
 
 @pytest.mark.parametrize(
@@ -2647,7 +2896,7 @@ def test_crop_transparent_margins_ratio_holds_on_both_axes(size, bbox):
     [
         # nothing but transparency: no subject to crop to
         (None, None),
-        # subject already fills the frame: the padded box is the whole canvas
+        # subject already fills the frame: the box is the whole canvas
         ((0, 0, 1599, 899), None),
         # full-height subject in a 16:9 frame: trimming the sides would
         # change the ratio, so an aspect-locked crop can do nothing here
