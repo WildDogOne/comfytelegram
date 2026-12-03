@@ -22,6 +22,29 @@
     checkpoint — it's just prompt text through `CLIPTextEncode`; a model
     profile's `positive_prompt_prefix` could carry DSL conventions.
 
+- **BEN3 background removal** (PramaLLC, Nov 2026):
+  https://github.com/PramaLLC/BEN3 — successor of BEN/BEN2, DINOv3
+  ViT-B/16 encoder + DPT decoder, MIT, weights on HF (`PramaLLC/BEN3`,
+  single `ben3.pth`), 1024×1024 inference, plain PIL API
+  (`BEN3.from_pretrained(...).inference(img)` → RGBA + 8-bit mask).
+  Findings (already looked this up — don't re-research):
+  - The open release is only the multi-hypothesis *generator* (3
+    candidate masks + a selection head); the second-stage **fusion
+    network is proprietary** (paid API/licensing only), so the
+    advertised edge refinement and hair-detail quality are not in the
+    open weights.
+  - Open generator still beats our current BiRefNet on DIS5K hard
+    masks: weighted F 0.892 vs 0.858, MAE 0.028 vs 0.035 (fusion model
+    would be 0.905/0.026). Benchmarks measure hard masks, not alpha
+    mattes — unclear whether its matte is cleaner than BiRefNet's
+    never-quite-zero haze that `generation.py`'s crop logic works around.
+  - No ComfyUI node exists (too new; `ComfyUI-RMBG` covers BEN/BEN2,
+    not BEN3), and building/wiring a custom node is explicitly not
+    wanted. So this only becomes interesting when a node pack picks it
+    up or ComfyUI core adds it to `LoadBackgroundRemovalModel`'s combo —
+    then it's a drop-in swap in `build_bg_removal` plus staging the
+    `.pth` like WD14/SAM.
+
 - **Connected-component subject box for "🔲 Crop"**
   (`generation._subject_bbox`): the crop boxes the subject as the *bbox* of
   alpha ≥ 128 grown by a 15% fringe allowance, which filters BiRefNet's
