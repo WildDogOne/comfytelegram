@@ -9,11 +9,13 @@ for why the new row must never fetch its source from ComfyUI.
 import io
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 from PIL import Image
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from comfytelegram.handlers import (
+    INPUT_DIR_FILENAME_PREFIX,
     TELEGRAM_ONLY_FILENAME_PREFIX,
     _fetch_source_image,
     _post_process_keyboard,
@@ -197,6 +199,56 @@ async def test_a_telegram_only_source_never_consults_comfyui():
     assert data == b"edited"
     client.get_image_bytes.assert_not_awaited()
     on_fallback.assert_not_awaited()  # not a fallback: the intended source
+
+
+@pytest.mark.asyncio
+async def test_an_input_dir_source_is_fetched_with_type_input():
+    """A bot-side upload (a flattened sticker, see `_link_edit_to_result`)
+    lives in ComfyUI's *input* dir — the marker must route the lookup to
+    `type=input`, not walk into a `type=output` 404 whose fallback would
+    hand back the raw alpha-bearing Telegram bytes."""
+    client = AsyncMock()
+    client.get_image_bytes.return_value = b"flattened"
+    bot = AsyncMock()
+    on_fallback = AsyncMock()
+
+    data = await _fetch_source_image(
+        client,
+        bot,
+        f"{INPUT_DIR_FILENAME_PREFIX}tgsticker_x.png",
+        "fid",
+        on_fallback=on_fallback,
+    )
+
+    assert data == b"flattened"
+    client.get_image_bytes.assert_awaited_once_with("tgsticker_x.png", "", "input")
+    bot.get_file.assert_not_called()
+    on_fallback.assert_not_awaited()  # not a fallback: the intended source
+
+
+@pytest.mark.asyncio
+async def test_a_cleaned_input_dir_degrades_a_marked_source_to_the_telegram_copy():
+    """Same degradation the unmarked branch has: if even ComfyUI's input
+    dir was cleaned, the Telegram copy (raw, alpha-bearing) is better than
+    a hard failure — with the usual notice that it's the degraded source."""
+    client = AsyncMock()
+    client.get_image_bytes.side_effect = aiohttp.ClientError("404")
+    bot = AsyncMock()
+    tg_file = AsyncMock()
+    tg_file.download_as_bytearray.return_value = bytearray(b"raw-sticker")
+    bot.get_file.return_value = tg_file
+    on_fallback = AsyncMock()
+
+    data = await _fetch_source_image(
+        client,
+        bot,
+        f"{INPUT_DIR_FILENAME_PREFIX}tgsticker_x.png",
+        "fid",
+        on_fallback=on_fallback,
+    )
+
+    assert data == b"raw-sticker"
+    on_fallback.assert_awaited_once()
 
 
 @pytest.mark.asyncio

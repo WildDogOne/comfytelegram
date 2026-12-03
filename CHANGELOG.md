@@ -15,8 +15,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   can also *be* the `/pose` upload or an edited-image reply link, since
   sticker files download by `file_id` like any other Telegram file.
   Animated (TGS) and video (WebM) stickers get a short "not a still image"
-  explanation instead of the generic "I didn't understand that". The 512px
-  Telegram caps every sticker at is the quality ceiling.
+  explanation instead of the generic "I didn't understand that". Telegram
+  caps every sticker at 512px, and that's the quality ceiling.
 
 - **VRAM-aware batch clamp**: a multi-image generation now asks ComfyUI's
   `/system_stats` how much VRAM is actually free and, when the requested

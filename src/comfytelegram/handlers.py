@@ -158,7 +158,7 @@ from comfytelegram.settings import Settings
 from comfytelegram.settings_menu import handle_custom_value_message
 from comfytelegram.storage import IMAGE_FORMAT_PNG, INPAINT_JOB_TTL_SECONDS, Storage
 from comfytelegram.tags import TagDatabase, TagResult, TagSource, category_label
-from comfytelegram.topics import pop_pending, set_pending
+from comfytelegram.topics import peek_pending, pop_pending, set_pending
 from comfytelegram.workflows import (
     BG_REMOVAL_MODEL,
     DrawnMaskHandDetailerParams,
@@ -1344,6 +1344,18 @@ _SOURCE_FALLBACK_NOTICE = (
 #: friends pass it to ComfyUI's `/upload/image` as-is.
 TELEGRAM_ONLY_FILENAME_PREFIX = "tgonly_"
 
+#: `pending_result.filename` prefix marking a row whose source image lives
+#: in ComfyUI's *input* directory — a bot-side upload (see
+#: `_link_edit_to_result`'s `flattened_png`: a sticker's flattened copy, the
+#: only version of it ComfyUI can load without dropping the alpha).
+#: `_fetch_source_image`/`_send_archive_copy` resolve these via
+#: `/view?type=input`; the bare name would 404 against `type=output` and
+#: silently fall back to the raw Telegram bytes. Like the tgonly marker
+#: it's storage bookkeeping — the few call sites that reuse the stored
+#: name as an upload/result name strip it; the rest just pass it to
+#: ComfyUI as an arbitrary upload name, where it's harmless.
+INPUT_DIR_FILENAME_PREFIX = "tginput_"
+
 
 async def _fetch_source_image(
     client: ComfyClient,
@@ -1378,9 +1390,23 @@ async def _fetch_source_image(
 
     A `TELEGRAM_ONLY_FILENAME_PREFIX` row skips ComfyUI entirely, and
     without the notice: the Telegram copy is the only correct source
-    there, not a fallback."""
+    there, not a fallback. An `INPUT_DIR_FILENAME_PREFIX` row queries
+    `/view?type=input` with the marker stripped — its file is a bot-side
+    upload, so `type=output` would 404 on a file that *is* there and the
+    fallback would hand back the raw (alpha-bearing) Telegram bytes. If
+    even the input dir has been cleaned, it degrades to that Telegram
+    copy with the usual fallback notice."""
     if filename.startswith(TELEGRAM_ONLY_FILENAME_PREFIX):
         return await _download_telegram_file(bot, file_id)
+    if filename.startswith(INPUT_DIR_FILENAME_PREFIX):
+        try:
+            return await client.get_image_bytes(
+                filename.removeprefix(INPUT_DIR_FILENAME_PREFIX), "", "input"
+            )
+        except (ComfyUIError, aiohttp.ClientError, TimeoutError):
+            if on_fallback is not None:
+                await on_fallback()
+            return await _download_telegram_file(bot, file_id)
     try:
         return await client.get_image_bytes(filename, "", "output")
     except (ComfyUIError, aiohttp.ClientError, TimeoutError):
@@ -2555,7 +2581,9 @@ async def _process_one_inpaint_job(
         client,
         status_message,
         source_bytes,
-        pending["filename"],
+        pending["filename"]
+        .removeprefix(TELEGRAM_ONLY_FILENAME_PREFIX)
+        .removeprefix(INPUT_DIR_FILENAME_PREFIX),
         full_params,
         result["mask"],
         post_process_kind=drawn_mask_kind["post_process_kind"],
@@ -3914,6 +3942,8 @@ async def _link_edit_to_result(
     chat_id: int,
     file_id: str,
     *,
+    pending_pose: bool = False,
+    stored_filename: str | None = None,
     compression_note: str | None = None,
 ) -> bool:
     """Attach the settings of the bot result `message` replies to onto the
@@ -3931,11 +3961,18 @@ async def _link_edit_to_result(
     `TELEGRAM_ONLY_FILENAME_PREFIX`, since the original's `filename` on
     ComfyUI is exactly the unedited image this replaces. No file download
     happens here: a `file_id` is all `pending_result` stores.
+    `pending_pose` — the caller already knows `/pose` is waiting for this
+    upload (`topics.peek_pending`/`_pose_captioned`) — hands the message to
+    the pose flow instead of claiming it here. `stored_filename` overrides
+    the default tgonly row name when the caller has already put a better
+    source somewhere — `sticker_message` uploads the sticker's white-
+    flattened PNG to ComfyUI's input dir and passes the marked name, since
+    LoadImage composites the raw alpha-bearing sticker WebP over black.
     `compression_note`, when given, is the caller's heads-up that this
     upload path is lossy (photo, sticker) rather than byte-preserving
     (file)."""
     replied = message.reply_to_message
-    if replied is None:
+    if replied is None or pending_pose:
         return False
     source_id = _result_id_from_message(replied)
     if source_id is None:
@@ -3956,7 +3993,7 @@ async def _link_edit_to_result(
         result_id,
         chat_id,
         file_id,
-        f"{TELEGRAM_ONLY_FILENAME_PREFIX}edited_{result_id}.png",
+        stored_filename or f"{TELEGRAM_ONLY_FILENAME_PREFIX}edited_{result_id}.png",
         pending["base_params"],
         # An edit of that picture — "🎨 Paint Regions" over it should start
         # from the original's noise, like painting over the original would.
@@ -4005,6 +4042,8 @@ async def photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         context,
         chat_id,
         message.photo[-1].file_id,
+        pending_pose=peek_pending(context.chat_data, "awaiting_pose", message) is not None
+        or _pose_captioned(message),
         compression_note=(
             "ℹ️ Sent as a photo, so Telegram compressed it (and capped its size). "
             "Send it as a file instead for full quality."
@@ -4051,6 +4090,10 @@ def _flatten_sticker(data: bytes) -> bytes:
     if "A" not in image.getbands():
         return data
     flat = Image.new("RGB", image.size, "white")
+    # `paste(image, (0, 0), image)` — the sticker-halo premultiply pitfall
+    # (AGENTS.md) does NOT apply here: it only bites when the *destination*
+    # is a transparent RGBA canvas, and this destination is opaque white
+    # RGB, so the composite is plain over-white.
     flat.paste(image, (0, 0), image)
     out = io.BytesIO()
     flat.save(out, format="PNG")
@@ -4067,7 +4110,7 @@ async def sticker_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     `file_id` like any other Telegram file, so a sticker can *be* the
     chat's pose. Animated (TGS) and video (WebM) stickers are declined:
     their bytes aren't a still image either analyzer or DWPose can read.
-    The 512px Telegram downscales every sticker to is a quality ceiling
+    Telegram downscales every sticker to 512px, and that ceiling is
     nothing here can undo — worth remembering when a caption on a tiny
     line-art sticker comes out thin."""
     settings: Settings = context.bot_data["settings"]
@@ -4088,6 +4131,15 @@ async def sticker_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
+    # Pose intent first, checked *without* consuming: a sticker `/pose` is
+    # waiting for (or captioned `/pose`) must reach the pose flow even when
+    # it happens to reply to a bot result, so the edit-reply link has to
+    # stand down here — `peek_pending` keeps the pending state intact for
+    # `_consume_pose_upload`'s own pop below.
+    pending_pose = peek_pending(
+        context.chat_data, "awaiting_pose", message
+    ) is not None or _pose_captioned(message)
+
     status_message = await start_reply_status(context.bot_data, message, "Reading sticker…")
     source_bytes = await _run_reporting_errors(
         status_message,
@@ -4095,32 +4147,78 @@ async def sticker_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "sticker download",
         _download_telegram_file(context.bot, sticker.file_id),
     )
-    if source_bytes is None:
-        return
-    try:
-        flat_bytes = await asyncio.to_thread(_flatten_sticker, source_bytes)
-    except Exception:
-        logger.warning("Couldn't decode sticker file", exc_info=True)
-        await status_message.edit_text(
-            "I couldn't read that sticker file — it isn't an image I can decode."
-        )
-        return
+    download_failed = source_bytes is None
+    flat_bytes: bytes | None = None
+    if source_bytes is not None:
+        try:
+            flat_bytes = await asyncio.to_thread(_flatten_sticker, source_bytes)
+        except Exception:
+            logger.warning("Couldn't decode sticker file", exc_info=True)
 
-    if await _consume_pose_upload(update, context, sticker.file_id, data=flat_bytes):
-        await status_message.delete()
-        return
+    if pending_pose:
+        if download_failed:
+            return  # `_run_reporting_errors` already said why
+        if flat_bytes is None:
+            await status_message.edit_text(
+                "I couldn't read that sticker file — it isn't an image I can decode."
+            )
+            return
+        if await _consume_pose_upload(update, context, sticker.file_id, data=flat_bytes):
+            await status_message.delete()
+            return
 
-    if await _link_edit_to_result(
+    # The edit-reply link works even when the bytes couldn't be read — the
+    # link only stores the `file_id` — but then the row points at the raw
+    # alpha-bearing sticker WebP instead of a flattened ComfyUI upload, so
+    # post-processing passes on it lose the transparency; the note says so
+    # whenever the row ends up pointing at the raw bytes.
+    link_note = (
+        "ℹ️ Stickers are downscaled to 512×512 by Telegram. For a full-quality "
+        "analysis send the image as a photo or file instead."
+    )
+    raw_source = flat_bytes is None
+    stored_filename = None
+    link_candidate = (
+        not pending_pose
+        and message.reply_to_message is not None
+        and _result_id_from_message(message.reply_to_message) is not None
+    )
+    if flat_bytes is not None and link_candidate:
+        result_id = uuid.uuid4().hex[:12]
+        try:
+            upload = await client.upload_image(
+                flat_bytes, filename=f"tgsticker_{result_id}.png", overwrite=True
+            )
+        except (ComfyUIError, aiohttp.ClientError, TimeoutError, OSError):
+            # ComfyUI unreachable — the link still works off the `file_id`;
+            # it just points at the raw sticker WebP (LoadImage will drop
+            # its alpha).
+            logger.warning("Couldn't upload flattened sticker for link", exc_info=True)
+            raw_source = True
+        else:
+            stored_filename = INPUT_DIR_FILENAME_PREFIX + upload["name"]
+    if not pending_pose and await _link_edit_to_result(
         message,
         context,
         chat_id,
         sticker.file_id,
+        stored_filename=stored_filename,
         compression_note=(
-            "ℹ️ Stickers are downscaled to 512×512 by Telegram. For a full-quality "
-            "analysis send the image as a photo or file instead."
+            link_note
+            if not raw_source
+            else link_note + " (I couldn't get a flattened copy of this sticker, "
+            "so post-processing buttons on it may mishandle its transparency.)"
         ),
     ):
         await status_message.delete()
+        return
+
+    if download_failed:
+        return  # already reported
+    if flat_bytes is None:
+        await status_message.edit_text(
+            "I couldn't read that sticker file — it isn't an image I can decode."
+        )
         return
 
     checkpoint = await _resolve_checkpoint_or_default(message, chat_id, storage, client, context)
@@ -4444,7 +4542,14 @@ async def _send_archive_copy(
 
     async def _fetch_and_send() -> None:
         filename = pending["filename"]
-        if filename.startswith(TELEGRAM_ONLY_FILENAME_PREFIX):
+        if filename.startswith(INPUT_DIR_FILENAME_PREFIX):
+            data = await client.get_image_bytes(
+                filename.removeprefix(INPUT_DIR_FILENAME_PREFIX), "", "input"
+            )
+            seed = None
+            noise_index = pending.get("noise_index")
+            filename = Path(filename).with_suffix(".png").name
+        elif filename.startswith(TELEGRAM_ONLY_FILENAME_PREFIX):
             data = await _download_telegram_file(bot, pending["file_id"])
             if not is_png(data):
                 data = await asyncio.to_thread(_to_png, data)
@@ -7339,7 +7444,11 @@ async def _run_crop_and_send(
     # `tgonly_cropped_edited_…` rather than stacking a second prefix — every
     # reader here only checks `startswith`, but the name is what the user sees
     # as the Telegram document filename.
-    source_filename = pending["filename"].removeprefix(TELEGRAM_ONLY_FILENAME_PREFIX)
+    source_filename = (
+        pending["filename"]
+        .removeprefix(TELEGRAM_ONLY_FILENAME_PREFIX)
+        .removeprefix(INPUT_DIR_FILENAME_PREFIX)
+    )
     try:
         cropped = await asyncio.to_thread(
             crop_transparent_margins, source_bytes, source_filename, full_params
@@ -7679,6 +7788,15 @@ async def pose_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
+def _pose_captioned(message: Message) -> bool:
+    """Whether `message`'s caption claims it as a pose upload (`/pose`, or
+    `/pose <anything>`) — the caption-side twin of the `awaiting_pose`
+    pending state, shared by `_consume_pose_upload` and the up-front pose
+    checks in `sticker_message`."""
+    caption = (message.caption or "").strip().lower()
+    return caption == "/pose" or caption.startswith(("/pose ", "/pose@"))
+
+
 async def _consume_pose_upload(
     update: Update, context: ContextTypes.DEFAULT_TYPE, file_id: str, *, data: bytes | None = None
 ) -> bool:
@@ -7691,8 +7809,7 @@ async def _consume_pose_upload(
     passes its transparency-flattened copy — the detector needs opaque
     pixels)."""
     message = update.effective_message
-    caption = (message.caption or "").strip().lower()
-    captioned = caption == "/pose" or caption.startswith(("/pose ", "/pose@"))
+    captioned = _pose_captioned(message)
     if not pop_pending(context.chat_data, "awaiting_pose", message) and not captioned:
         return False
 

@@ -50,3 +50,15 @@ def pop_pending(chat_data: dict[str, Any], key: str, message: Message | None) ->
     if not topics:
         chat_data.pop(key, None)
     return value
+
+
+def peek_pending(chat_data: dict[str, Any], key: str, message: Message | None) -> Any:
+    """`pop_pending`'s non-destructive twin: the pending value for
+    `message`'s topic without consuming it, for callers that must know a
+    follow-up is pending *before* deciding what to do with the current
+    message (e.g. `sticker_message`, which must not let the edit-reply link
+    claim an upload `/pose` is still waiting for)."""
+    topics = chat_data.get(key)
+    if not topics:
+        return None
+    return topics.get(topic_id(message))
