@@ -225,10 +225,13 @@ UPSCALE_CANCEL_CALLBACK_KIND = "upscale_cancelled"
 #: anywhere, unlike a profile's own JSON-file defaults.
 #: `UPSCALE_PROMPT_CALLBACK_KIND` sets the matching `awaiting_upscale_prompt`
 #: flag (see `_consume_awaiting_upscale_prompt`) and first replies with a
-#: copiable copy of the prompt that pass would otherwise be conditioned on —
-#: the image's own effective positive/negative — then takes the next message
-#: as a replacement for it. Same one-shot, never-saved rule as the two
-#: numbers above.
+#: copiable copy of just what the user typed (the raw positive/negative,
+#: without the profile prefixes, character prompt or LoRA trigger words folded
+#: in; regional rows and rows predating the raw fields get the built prompt
+#: instead), then takes the next message as a replacement for it —
+#: `_build_upscale_prompt` folds the additions back in, so the pass still runs
+#: on the full prompt. Same one-shot, never-saved rule as the two numbers
+#: above.
 UPSCALE_DEFAULTS_CALLBACK_KIND = "upscale_defaults"
 UPSCALE_CUSTOM_CALLBACK_KIND = "upscale_custom"
 UPSCALE_PROMPT_CALLBACK_KIND = "upscale_prompt"
@@ -1308,9 +1311,12 @@ def _raw_prompt_copy_text(raw_positive: str, raw_negative: str) -> str:
     message text. `raw_positive` alone when there's no raw negative;
     otherwise `raw_positive` + this bot's own "---" block separator (see
     `_split_negative_prompt`) + `raw_negative`, so pasting the result back
-    in as a new prompt message round-trips through that same split."""
+    in as a new prompt message round-trips through that same split. A
+    negative-only prompt keeps the separator — dropping it would make the
+    copy read back as a positive — but not the blank line before it, which
+    `NEGATIVE_BLOCK_SEP_RE` doesn't need."""
     if raw_negative:
-        return f"{raw_positive}\n---\n{raw_negative}"
+        return f"{raw_positive}\n---\n{raw_negative}" if raw_positive else f"---\n{raw_negative}"
     return raw_positive
 
 
@@ -4880,12 +4886,17 @@ async def postprocess_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     those as a one-shot override — never saved, unlike a profile's own
     defaults. `UPSCALE_PROMPT_CALLBACK_KIND` sits on its own keyboard row and
     sets the matching `awaiting_upscale_prompt` flag instead: it first replies
-    with a copiable copy of the prompt this pass would be conditioned on (the
-    image's *effective* positive/negative, via `_raw_prompt_copy_text`, plus a
+    with a copiable copy of the prompt — the image's *raw* positive/negative
+    (what the user typed, via `_raw_prompt_copy_text`; the effective one only
+    as a fallback for rows without raw fields), plus a
     "📋 Copy" button where Telegram's `MAX_COPY_TEXT` cap allows), then
     `_consume_awaiting_upscale_prompt` takes the next message as a
     replacement for it — a whole prompt, split for a `---` negative block the
-    same way a generation prompt is, so the copy round-trips back in as-is.
+    same way a generation prompt is, so the copy round-trips back in as-is,
+    and `_build_upscale_prompt` re-folds the profile prefixes, character
+    prompt and trigger words around it (`_upscale_prompt_is_raw` decides both
+    which copy goes out and whether the replacement is rebuilt, so the two
+    always agree).
     `-` means "keep the original". The already-large-image gate applies either way: a fresh
     `"upscale"` tap (post-choice) on an image already at or beyond
     `UPSCALE_CONFIRM_THRESHOLD_PX` doesn't upscale immediately either — it
@@ -5251,8 +5262,8 @@ async def postprocess_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         await anchor.reply_text(
             "This upscale runs with the prompt the image was generated with. "
             "Send a prompt to use instead, for this one image (`-` keeps the "
-            "original, a `---` line starts a negative). Here's the current "
-            "one — copy it, edit, send it back.",
+            "original, a `---` line starts a negative). Here's the prompt as "
+            "you typed it — copy it, edit, send it back.",
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("↩ Cancel", callback_data=f"pp:upscale:{result_id}")]]
             ),
@@ -5261,12 +5272,24 @@ async def postprocess_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         # thing (via "📋 Copy" where Telegram's 256-char `copy_text` cap
         # allows, or by selecting the message text) pastes straight back in
         # as a replacement — same shape as "🐛 Show Prompt"'s "as typed"
-        # reply, but the *effective* prompt rather than what was typed,
-        # since that's what this pass is actually conditioned on. An image
-        # with no prompt at all (imported, or a hand-edited one) has nothing
-        # to copy, and Telegram rejects an empty message outright — say so
-        # instead, same guard "🐛 Show Prompt" has.
-        current = _raw_prompt_copy_text(full_params.positive_prompt, full_params.negative_prompt)
+        # reply: the raw prompt the user typed, not the effective one with the
+        # profile prefixes, the character prompt and the LoRA trigger words
+        # folded in (`_upscale_prompt_is_raw` says when that's available;
+        # regional rows and rows predating the raw fields get the built prompt
+        # instead). What runs is still the full prompt — `_build_upscale_prompt`
+        # folds those additions back in on the way through, the same way
+        # "✏️ Detail Prompt" re-applies them. An image
+        # with no prompt to show (imported, or a hand-edited one whose
+        # metadata is gone) has nothing to copy, and Telegram rejects an empty
+        # message outright — say so instead, same guard "🐛 Show Prompt" has.
+        if _upscale_prompt_is_raw(full_params):
+            current = _raw_prompt_copy_text(
+                full_params.raw_positive_prompt, full_params.raw_negative_prompt
+            )
+        else:
+            current = _raw_prompt_copy_text(
+                full_params.positive_prompt, full_params.negative_prompt
+            )
         if not current:
             await anchor.reply_text(
                 "This image has no prompt to show — send the prompt the upscale should use."
@@ -6703,6 +6726,79 @@ def _parse_upscale_custom_input(
     return denoise, tile_strength
 
 
+def _upscale_prompt_is_raw(params: GenerationParams) -> bool:
+    """Whether "✏️ Prompt" can show and replace `params`' prompt as typed —
+    checked both when the copy goes out and when the replacement comes back, so
+    the two always agree. Excludes a regional image, whose typed prompt is the
+    whole `/rp` layout (its region prompts live in `params.regions`, not in the
+    built positive), and a row written before the raw fields existed — same two
+    exclusions as `_detail_prefill_is_raw`, which additionally requires the
+    positive side specifically because its editor has separate positive and
+    negative fields to fill."""
+    return not params.regions and bool(params.raw_positive_prompt or params.raw_negative_prompt)
+
+
+def _build_upscale_prompt(
+    storage: Storage,
+    chat_id: int,
+    full_params: GenerationParams,
+    profiles: list[ModelProfile],
+    positive: str | None,
+    negative: str | None,
+) -> tuple[str | None, str | None]:
+    """An "✏️ Prompt" replacement built up the way `resolve_generation_params`
+    builds a typed prompt — this chat's profile prefixes in front, the active
+    character's prompt next, and on the positive side the trigger words of the
+    LoRAs this image was generated with (the ones the upscale actually loads) —
+    so the pass runs on the *full* prompt even though the copy shown was only
+    the user's own text. Mirrors `_build_typed_detail_prompt`.
+
+    Rebuilt from the live profile rather than spliced into the stored built
+    prompt: the stored copy has `$name`s expanded and `<lora:…>` tags stripped
+    while the raw one has neither, and a tag the user typed can also appear in
+    the profile prefix or the character prompt, so no substring of one reliably
+    marks the user's part inside the other. `None` on either side means "keep
+    the image's own", left untouched."""
+    profile = resolve_profile(full_params.checkpoint, profiles)
+    profile = apply_profile_override(
+        profile, full_params.checkpoint, storage.get_override(chat_id, full_params.checkpoint)
+    )
+    if profile is None:
+        return positive, negative
+    active_character_name = storage.get_active_character_name(chat_id)
+    character = (
+        storage.get_character(chat_id, active_character_name) if active_character_name else None
+    )
+    if positive is not None:
+        # Same "unless already in it" guard `_apply_detail_loras` uses for
+        # trigger words: a round-tripped copy can carry `$name`s, which the
+        # caller has already expanded to the character's own text.
+        folded = positive.casefold()
+        by_name = {lora.name: lora for lora in profile.loras}
+        trigger_words = join_nonempty(
+            [
+                by_name[spec.name].trigger_words
+                for spec in full_params.loras
+                if spec.name in by_name
+                and by_name[spec.name].trigger_words
+                and by_name[spec.name].trigger_words.casefold() not in folded
+            ]
+        )
+        character_positive = character["positive_prompt"] if character else ""
+        if character_positive and character_positive.casefold() in folded:
+            character_positive = ""
+        positive = join_nonempty(
+            [profile.positive_prompt_prefix, trigger_words, character_positive, positive]
+        )
+    if negative is not None:
+        folded = negative.casefold()
+        character_negative = character["negative_prompt"] if character else ""
+        if character_negative and character_negative.casefold() in folded:
+            character_negative = ""
+        negative = join_nonempty([profile.negative_prompt_prefix, character_negative, negative])
+    return positive, negative
+
+
 async def _run_upscale_with_overrides(
     message: Message,
     context: ContextTypes.DEFAULT_TYPE,
@@ -6849,7 +6945,12 @@ async def _consume_awaiting_upscale_prompt(
     same treatment a generation prompt gets before it reaches a CLIPTextEncode:
     the "---" negative split (see `_split_negative_prompt`), `$name` reference
     expansion, and `<ar:…>`/`<lora:…>` tags taken out — so the copiable
-    current-prompt reply that preceded it round-trips straight back in. The
+    as-typed-prompt reply that preceded it round-trips straight back in. That
+    reply leaves out the profile prefixes, the character prompt and the LoRA
+    trigger words, so `_build_upscale_prompt` folds them back in around the
+    incoming text — rebuilt from the live profile rather than matched back
+    into the stored built prompt, which has `$name`s expanded and tags
+    stripped and so shares no reliable substring with what was shown. The
     entry only stays armed for `UPSCALE_PROMPT_ENTRY_TTL_SECONDS`; after that
     the message is the generation prompt it looks like, not an upscale."""
     message = update.effective_message
@@ -6872,6 +6973,7 @@ async def _consume_awaiting_upscale_prompt(
         await message.reply_text("That image has expired — nothing to upscale.")
         return True
     full_params = _deserialize_generation_params(pending["base_params"])
+    profiles: list[ModelProfile] = context.bot_data["profiles"]
 
     raw = (message_text(message) or "").strip()
     if not raw:
@@ -6888,8 +6990,8 @@ async def _consume_awaiting_upscale_prompt(
     # reuses the LoRAs the image was generated with (that's what makes the
     # refinement match), and raw "<lora:foo>" sitting in a CLIPTextEncode
     # conditions on nothing but noise. Say so, since the tag was typed on
-    # purpose — the copiable prompt shown before this reply never has tags,
-    # so this only catches one typed in by hand.
+    # purpose — including one brought back by a round-tripped copy, which the
+    # as-typed reply does carry (see `GenerationParams.raw_positive_prompt`).
     raw, lora_tags = extract_lora_tags(raw)
     if lora_tags:
         await message.reply_text(
@@ -6932,6 +7034,7 @@ async def _consume_awaiting_upscale_prompt(
     # the image's own; bare "-tag" tokens are shorthand and are appended to it
     # instead, exactly as they are when generating.
     explicit_block = bool(NEGATIVE_BLOCK_SEP_RE.search(raw))
+    as_typed = _upscale_prompt_is_raw(full_params)
     if not positive and not negative:
         # A bare "---" (or nothing readable left of it): treat as "keep the
         # original prompts" rather than conditioning the pass on nothing.
@@ -6956,6 +7059,24 @@ async def _consume_awaiting_upscale_prompt(
                 if negative or references.negatives
                 else None
             )
+
+    if as_typed:
+        # The copy shown was only what the user typed, so put back around it
+        # what `resolve_generation_params` folds in — profile prefixes, the
+        # active character's prompt, this image's LoRA trigger words — and the
+        # pass runs on the full prompt again. The bare "-tag" negative is left
+        # out of that: it was already appended to the image's own negative,
+        # which carries all of those.
+        prompt_override, rebuilt_negative = _build_upscale_prompt(
+            storage,
+            chat_id,
+            full_params,
+            profiles,
+            prompt_override,
+            negative_override if explicit_block else None,
+        )
+        if explicit_block:
+            negative_override = rebuilt_negative
 
     return await _run_upscale_with_overrides(
         message,

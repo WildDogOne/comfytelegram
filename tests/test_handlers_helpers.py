@@ -103,7 +103,7 @@ from comfytelegram.settings import Settings
 from comfytelegram.storage import IMAGE_FORMAT_PNG
 from comfytelegram.tags import TagResult, TagSource
 from comfytelegram.topics import NO_TOPIC
-from comfytelegram.workflows import GenerationParams, LoraSpec
+from comfytelegram.workflows import GenerationParams, LoraSpec, RegionSpec
 
 
 def _settings(**overrides) -> Settings:
@@ -1505,6 +1505,8 @@ def _pending_result_mock(
     *,
     raw_positive: str = "",
     raw_negative: str = "",
+    regions: list[RegionSpec] | None = None,
+    loras: list[LoraSpec] | None = None,
 ) -> MagicMock:
     params = GenerationParams(
         checkpoint="fluffyfurry.safetensors",
@@ -1512,6 +1514,8 @@ def _pending_result_mock(
         negative_prompt=negative,
         raw_positive_prompt=raw_positive,
         raw_negative_prompt=raw_negative,
+        regions=regions or [],
+        loras=loras or [],
     )
     storage = MagicMock()
     storage.get_pending_result.return_value = {
@@ -1520,6 +1524,13 @@ def _pending_result_mock(
         "file_id": "file123",
         "filename": "source.png",
     }
+    # No /settings override, no active character, nothing saved to expand `$`
+    # against — the plain-chat case every one of these tests assumes unless it
+    # says otherwise.
+    storage.get_override.return_value = {}
+    storage.get_active_character_name.return_value = None
+    storage.list_characters.return_value = []
+    storage.list_favorites.return_value = []
     return storage
 
 
@@ -2062,9 +2073,10 @@ async def test_upscale_confirm_applies_a_stashed_custom_override():
 
 @pytest.mark.asyncio
 async def test_upscale_prompt_tap_arms_the_entry_and_replies_with_the_current_prompt():
-    """ "✏️ Prompt" must show what the pass is conditioned on *now*, label-free
-    and copyable, so editing it means changing a few tags instead of typing
-    the whole thing out."""
+    """ "✏️ Prompt" must show the prompt *as the user typed it* — no profile
+    prefix or character prompt folded in — label-free and copyable, so
+    editing it means changing a few tags instead of typing the whole
+    thing out."""
     query = AsyncMock()
     query.data = f"pp:{UPSCALE_PROMPT_CALLBACK_KIND}:abc123"
     query.message.message_thread_id = None
@@ -2076,7 +2088,13 @@ async def test_upscale_prompt_tap_arms_the_entry_and_replies_with_the_current_pr
     update.effective_user.id = 1
 
     profile = ModelProfile(match=["*"], display_name="x")
-    storage = _pending_result_mock(profile, "fox, blue_eyes", "blurry")
+    storage = _pending_result_mock(
+        profile,
+        "best quality, fox, blue_eyes",
+        "blurry, lowres",
+        raw_positive="fox, blue_eyes",
+        raw_negative="blurry",
+    )
     context = _postprocess_context(storage, profile)
     context.bot.delete_message = AsyncMock()
     context.chat_data = {}
@@ -2089,6 +2107,119 @@ async def test_upscale_prompt_tap_arms_the_entry_and_replies_with_the_current_pr
     assert prompt_reply.args[0] == "fox, blue_eyes\n---\nblurry"
     copy_button = prompt_reply.kwargs["reply_markup"].inline_keyboard[0][0]
     assert copy_button.copy_text.text == "fox, blue_eyes\n---\nblurry"
+
+
+@pytest.mark.asyncio
+async def test_upscale_prompt_tap_omits_the_negative_when_the_user_typed_none():
+    """The common case: a profile supplies a `negative_prompt_prefix` but the
+    user never typed a negative. Showing the effective negative per side would
+    put those quality tags back into a reply that is meant to be only what
+    they wrote."""
+    query = AsyncMock()
+    query.data = f"pp:{UPSCALE_PROMPT_CALLBACK_KIND}:abc123"
+    query.message.message_thread_id = None
+    query.message.reply_to_message = None
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_user.id = 1
+
+    profile = ModelProfile(match=["*"], display_name="x")
+    storage = _pending_result_mock(
+        profile, "best quality, fox", "worst quality", raw_positive="fox"
+    )
+    context = _postprocess_context(storage, profile)
+    context.bot.delete_message = AsyncMock()
+    context.chat_data = {}
+
+    await postprocess_callback(update, context)
+
+    prompt_reply = query.message.reply_text.await_args_list[-1]
+    assert prompt_reply.args[0] == "fox"
+
+
+@pytest.mark.asyncio
+async def test_upscale_prompt_tap_keeps_the_separator_for_a_negative_only_prompt():
+    """An image typed as `---\nblurry` has an empty raw positive; the copy must
+    keep the separator (dropping it would paste back in as a positive) without
+    a blank line in front."""
+    query = AsyncMock()
+    query.data = f"pp:{UPSCALE_PROMPT_CALLBACK_KIND}:abc123"
+    query.message.message_thread_id = None
+    query.message.reply_to_message = None
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_user.id = 1
+
+    profile = ModelProfile(match=["*"], display_name="x")
+    storage = _pending_result_mock(
+        profile, "best quality", "worst quality, blurry", raw_negative="blurry"
+    )
+    context = _postprocess_context(storage, profile)
+    context.bot.delete_message = AsyncMock()
+    context.chat_data = {}
+
+    await postprocess_callback(update, context)
+
+    prompt_reply = query.message.reply_text.await_args_list[-1]
+    assert prompt_reply.args[0] == "---\nblurry"
+
+
+@pytest.mark.asyncio
+async def test_upscale_prompt_tap_shows_the_built_prompt_for_a_regional_image():
+    """A `/rp` row's raw prompt is the whole `/rp` layout, whose region prompts
+    don't live in the built positive at all — offering it as the upscale prompt
+    would round-trip into tag soup, so the built global prompt is shown."""
+    query = AsyncMock()
+    query.data = f"pp:{UPSCALE_PROMPT_CALLBACK_KIND}:abc123"
+    query.message.message_thread_id = None
+    query.message.reply_to_message = None
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_user.id = 1
+
+    profile = ModelProfile(match=["*"], display_name="x")
+    storage = _pending_result_mock(
+        profile,
+        "best quality, a fox",
+        raw_positive="a fox\n[left] one fox\n[right] two foxes",
+        regions=[
+            RegionSpec(label="left", prompt="one fox", x=0.0, y=0.0, w=0.5, h=1.0),
+            RegionSpec(label="right", prompt="two foxes", x=0.5, y=0.0, w=0.5, h=1.0),
+        ],
+    )
+    context = _postprocess_context(storage, profile)
+    context.bot.delete_message = AsyncMock()
+    context.chat_data = {}
+
+    await postprocess_callback(update, context)
+
+    prompt_reply = query.message.reply_text.await_args_list[-1]
+    assert prompt_reply.args[0] == "best quality, a fox"
+
+
+@pytest.mark.asyncio
+async def test_upscale_prompt_tap_falls_back_to_the_effective_prompt_without_raw_fields():
+    """A pending_result row serialized before `raw_*_prompt` existed has
+    nothing unprefixed to show — the effective prompt is the best available
+    copy rather than "no prompt to show"."""
+    query = AsyncMock()
+    query.data = f"pp:{UPSCALE_PROMPT_CALLBACK_KIND}:abc123"
+    query.message.message_thread_id = None
+    query.message.reply_to_message = None
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_user.id = 1
+
+    profile = ModelProfile(match=["*"], display_name="x")
+    storage = _pending_result_mock(profile, "best quality, fox", "blurry")
+    context = _postprocess_context(storage, profile)
+    context.bot.delete_message = AsyncMock()
+    context.chat_data = {}
+
+    await postprocess_callback(update, context)
+
+    prompt_reply = query.message.reply_text.await_args_list[-1]
+    assert prompt_reply.args[0] == "best quality, fox\n---\nblurry"
 
 
 @pytest.mark.asyncio
@@ -2201,6 +2332,361 @@ async def test_consume_awaiting_upscale_prompt_splits_a_negative_block():
     assert post_process_mock.await_args.kwargs["upscale_negative_prompt_override"] == (
         "lowres, blurry"
     )
+
+
+@pytest.mark.asyncio
+async def test_consume_awaiting_upscale_prompt_refolds_the_profile_additions():
+    """The copy shown is only what the user typed, but the pass must still run
+    on the full prompt: the profile prefixes and the image's own LoRA trigger
+    words go back in front, exactly as `resolve_generation_params` would put
+    them for a fresh typed prompt."""
+    message = AsyncMock()
+    message.text = "a cat"
+    message.message_thread_id = None
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    profile = ModelProfile(
+        match=["*"],
+        display_name="x",
+        positive_prompt_prefix="best quality",
+        negative_prompt_prefix="worst quality",
+        loras=[LoraDefault(name="blueberry.safetensors", trigger_words="blueberry style")],
+    )
+    storage = _pending_result_mock(
+        profile,
+        "best quality, blueberry style, a fox",
+        "worst quality, blurry",
+        raw_positive="a fox",
+        raw_negative="blurry",
+        loras=[LoraSpec(name="blueberry.safetensors")],
+    )
+    context = _upscale_prompt_context(storage, profile)
+
+    changed_result = GeneratedImage(
+        data=b"upscaled",
+        filename="out.png",
+        full_params=GenerationParams(
+            checkpoint="fluffyfurry.safetensors", positive_prompt="a cat", negative_prompt=""
+        ),
+        unchanged=False,
+    )
+    with patch(
+        "comfytelegram.handlers.post_process", new=AsyncMock(return_value=changed_result)
+    ) as post_process_mock:
+        assert await _consume_awaiting_upscale_prompt(update, context) is True
+
+    assert post_process_mock.await_args.kwargs["upscale_prompt_override"] == (
+        "best quality, blueberry style, a cat"
+    )
+    # No "---" in what was sent: the image's own full negative stays as-is.
+    assert post_process_mock.await_args.kwargs["upscale_negative_prompt_override"] is None
+
+
+@pytest.mark.asyncio
+async def test_consume_awaiting_upscale_prompt_refolds_both_sides_of_a_negative_block():
+    """A `---` block replaces the user's negative too, and the profile's
+    negative prefix goes back in front of the new one."""
+    message = AsyncMock()
+    message.text = "a cat\n---\nwatermark"
+    message.message_thread_id = None
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    profile = ModelProfile(
+        match=["*"],
+        display_name="x",
+        positive_prompt_prefix="best quality",
+        negative_prompt_prefix="worst quality",
+    )
+    storage = _pending_result_mock(
+        profile,
+        "best quality, a fox",
+        "worst quality, blurry",
+        raw_positive="a fox",
+        raw_negative="blurry",
+    )
+    context = _upscale_prompt_context(storage, profile)
+
+    changed_result = GeneratedImage(
+        data=b"upscaled",
+        filename="out.png",
+        full_params=GenerationParams(
+            checkpoint="fluffyfurry.safetensors", positive_prompt="a cat", negative_prompt=""
+        ),
+        unchanged=False,
+    )
+    with patch(
+        "comfytelegram.handlers.post_process", new=AsyncMock(return_value=changed_result)
+    ) as post_process_mock:
+        assert await _consume_awaiting_upscale_prompt(update, context) is True
+
+    assert post_process_mock.await_args.kwargs["upscale_prompt_override"] == "best quality, a cat"
+    assert post_process_mock.await_args.kwargs["upscale_negative_prompt_override"] == (
+        "worst quality, watermark"
+    )
+
+
+@pytest.mark.asyncio
+async def test_consume_awaiting_upscale_prompt_refolds_a_dollar_name_prompt():
+    """The case substring matching can't handle: the stored raw prompt still
+    has the `$name` as typed while the built one has it expanded, so the
+    additions have to come from the profile rather than from the built text."""
+    message = AsyncMock()
+    message.text = "$sara"
+    message.message_thread_id = None
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    profile = ModelProfile(
+        match=["*"],
+        display_name="x",
+        positive_prompt_prefix="best quality",
+        negative_prompt_prefix="worst quality",
+    )
+    storage = _pending_result_mock(
+        profile,
+        "best quality, 1girl, white hair",
+        "worst quality, lowres",
+        raw_positive="$sara",
+    )
+    storage.list_characters.return_value = [
+        {
+            "name": "sara",
+            "positive_prompt": "1girl, white hair",
+            "negative_prompt": "lowres",
+            "text": "",
+        }
+    ]
+    context = _upscale_prompt_context(storage, profile)
+
+    changed_result = GeneratedImage(
+        data=b"upscaled",
+        filename="out.png",
+        full_params=GenerationParams(
+            checkpoint="fluffyfurry.safetensors", positive_prompt="a cat", negative_prompt=""
+        ),
+        unchanged=False,
+    )
+    with patch(
+        "comfytelegram.handlers.post_process", new=AsyncMock(return_value=changed_result)
+    ) as post_process_mock:
+        assert await _consume_awaiting_upscale_prompt(update, context) is True
+
+    assert post_process_mock.await_args.kwargs["upscale_prompt_override"] == (
+        "best quality, 1girl, white hair"
+    )
+
+
+@pytest.mark.asyncio
+async def test_consume_awaiting_upscale_prompt_refolds_the_active_character():
+    """An image generated with a character active folds that character's own
+    positive and negative back in, not just the profile's prefixes."""
+    message = AsyncMock()
+    message.text = "a cat\n---\nblurry"
+    message.message_thread_id = None
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    profile = ModelProfile(
+        match=["*"],
+        display_name="x",
+        positive_prompt_prefix="best quality",
+        negative_prompt_prefix="worst quality",
+    )
+    storage = _pending_result_mock(
+        profile,
+        "best quality, 1girl, white hair, a fox",
+        "worst quality, dark skin, blurry",
+        raw_positive="a fox",
+        raw_negative="blurry",
+    )
+    storage.get_active_character_name.return_value = "Sara"
+    storage.get_character.return_value = {
+        "name": "Sara",
+        "positive_prompt": "1girl, white hair",
+        "negative_prompt": "dark skin",
+    }
+    context = _upscale_prompt_context(storage, profile)
+
+    changed_result = GeneratedImage(
+        data=b"upscaled",
+        filename="out.png",
+        full_params=GenerationParams(
+            checkpoint="fluffyfurry.safetensors", positive_prompt="a cat", negative_prompt=""
+        ),
+        unchanged=False,
+    )
+    with patch(
+        "comfytelegram.handlers.post_process", new=AsyncMock(return_value=changed_result)
+    ) as post_process_mock:
+        assert await _consume_awaiting_upscale_prompt(update, context) is True
+
+    assert post_process_mock.await_args.kwargs["upscale_prompt_override"] == (
+        "best quality, 1girl, white hair, a cat"
+    )
+    assert post_process_mock.await_args.kwargs["upscale_negative_prompt_override"] == (
+        "worst quality, dark skin, blurry"
+    )
+
+
+@pytest.mark.asyncio
+async def test_consume_awaiting_upscale_prompt_skips_additions_already_in_the_text():
+    """A replacement that already carries the LoRA's trigger word and the
+    character's prompt doesn't get them prepended a second time — same guard
+    `generation._apply_detail_loras` uses."""
+    message = AsyncMock()
+    message.text = "blueberry style, 1girl, white hair, a cat"
+    message.message_thread_id = None
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    profile = ModelProfile(
+        match=["*"],
+        display_name="x",
+        positive_prompt_prefix="best quality",
+        loras=[LoraDefault(name="blueberry.safetensors", trigger_words="blueberry style")],
+    )
+    storage = _pending_result_mock(
+        profile,
+        "best quality, blueberry style, 1girl, white hair, a fox",
+        raw_positive="a fox",
+        loras=[LoraSpec(name="blueberry.safetensors")],
+    )
+    storage.get_active_character_name.return_value = "Sara"
+    storage.get_character.return_value = {
+        "name": "Sara",
+        "positive_prompt": "1girl, white hair",
+        "negative_prompt": "",
+    }
+    context = _upscale_prompt_context(storage, profile)
+
+    changed_result = GeneratedImage(
+        data=b"upscaled",
+        filename="out.png",
+        full_params=GenerationParams(
+            checkpoint="fluffyfurry.safetensors", positive_prompt="a cat", negative_prompt=""
+        ),
+        unchanged=False,
+    )
+    with patch(
+        "comfytelegram.handlers.post_process", new=AsyncMock(return_value=changed_result)
+    ) as post_process_mock:
+        assert await _consume_awaiting_upscale_prompt(update, context) is True
+
+    assert post_process_mock.await_args.kwargs["upscale_prompt_override"] == (
+        "best quality, blueberry style, 1girl, white hair, a cat"
+    )
+
+
+@pytest.mark.asyncio
+async def test_consume_awaiting_upscale_prompt_appends_token_negatives_without_refolding():
+    """Bare "-tag" negatives append to the image's own negative, which already
+    carries the profile prefix — refolding that side too would double it."""
+    message = AsyncMock()
+    message.text = "a cat, -watermark"
+    message.message_thread_id = None
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    profile = ModelProfile(match=["*"], display_name="x", negative_prompt_prefix="worst quality")
+    storage = _pending_result_mock(
+        profile, "best quality, a fox", "worst quality, blurry", raw_positive="a fox"
+    )
+    context = _upscale_prompt_context(storage, profile)
+
+    changed_result = GeneratedImage(
+        data=b"upscaled",
+        filename="out.png",
+        full_params=GenerationParams(
+            checkpoint="fluffyfurry.safetensors", positive_prompt="a cat", negative_prompt=""
+        ),
+        unchanged=False,
+    )
+    with patch(
+        "comfytelegram.handlers.post_process", new=AsyncMock(return_value=changed_result)
+    ) as post_process_mock:
+        assert await _consume_awaiting_upscale_prompt(update, context) is True
+
+    assert post_process_mock.await_args.kwargs["upscale_negative_prompt_override"] == (
+        "worst quality, blurry, watermark"
+    )
+
+
+@pytest.mark.asyncio
+async def test_consume_awaiting_upscale_prompt_refolds_a_negative_only_entry():
+    """A leading `---` replaces just the negative, and its prefix goes back on
+    the front; the image's own positive is kept whole."""
+    message = AsyncMock()
+    message.text = "---\nwatermark"
+    message.message_thread_id = None
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    profile = ModelProfile(match=["*"], display_name="x", negative_prompt_prefix="worst quality")
+    storage = _pending_result_mock(
+        profile, "best quality, a fox", "worst quality, blurry", raw_positive="a fox"
+    )
+    context = _upscale_prompt_context(storage, profile)
+
+    changed_result = GeneratedImage(
+        data=b"upscaled",
+        filename="out.png",
+        full_params=GenerationParams(
+            checkpoint="fluffyfurry.safetensors", positive_prompt="a fox", negative_prompt=""
+        ),
+        unchanged=False,
+    )
+    with patch(
+        "comfytelegram.handlers.post_process", new=AsyncMock(return_value=changed_result)
+    ) as post_process_mock:
+        assert await _consume_awaiting_upscale_prompt(update, context) is True
+
+    assert post_process_mock.await_args.kwargs["upscale_prompt_override"] is None
+    assert post_process_mock.await_args.kwargs["upscale_negative_prompt_override"] == (
+        "worst quality, watermark"
+    )
+
+
+@pytest.mark.asyncio
+async def test_consume_awaiting_upscale_prompt_empty_negative_block_keeps_the_original():
+    """`a cat` plus an empty `---` block must not leave a dangling separator or
+    blank the negative — the image's own negative stays."""
+    message = AsyncMock()
+    message.text = "a cat\n---\n"
+    message.message_thread_id = None
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    profile = ModelProfile(match=["*"], display_name="x", positive_prompt_prefix="best quality")
+    storage = _pending_result_mock(
+        profile, "best quality, a fox", "worst quality, blurry", raw_positive="a fox"
+    )
+    context = _upscale_prompt_context(storage, profile)
+
+    changed_result = GeneratedImage(
+        data=b"upscaled",
+        filename="out.png",
+        full_params=GenerationParams(
+            checkpoint="fluffyfurry.safetensors", positive_prompt="a cat", negative_prompt=""
+        ),
+        unchanged=False,
+    )
+    with patch(
+        "comfytelegram.handlers.post_process", new=AsyncMock(return_value=changed_result)
+    ) as post_process_mock:
+        assert await _consume_awaiting_upscale_prompt(update, context) is True
+
+    assert post_process_mock.await_args.kwargs["upscale_prompt_override"] == "best quality, a cat"
+    assert post_process_mock.await_args.kwargs["upscale_negative_prompt_override"] is None
 
 
 @pytest.mark.asyncio

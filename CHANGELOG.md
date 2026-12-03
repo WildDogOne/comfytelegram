@@ -272,6 +272,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   prefixes and trigger words back when you tap Done (only for LoRAs that
   still run in that pass). They used to be in the text already and got
   added a second time. Regional images still pre-fill the full prompt.
+- **✏️ Upscale Prompt shows the prompt as you typed it**: the copiable
+  prompt reply before the "send a replacement prompt" entry now shows just
+  what you typed — no profile quality tags on the positive, and no negative
+  at all if you never wrote one — instead of the full effective prompt with
+  the profile's tags, the active character's prompt and LoRA trigger words
+  folded in. The upscale still runs with the full prompt: those additions are
+  folded back around the edited text, the same way "✏️ Detail Prompt"
+  re-applies them. Regional images and images generated before the typed
+  prompt was stored keep showing the full one.
 - **Mask editor info is folded away**: the detailer settings and LoRA note
   above the prompt fields now sit in a collapsed "Info" dropdown, giving
   the prompts and canvas more room. Needs a relay redeploy.

@@ -312,7 +312,7 @@ between them on the same message.
 
 | Button | What it does |
 |---|---|
-| 🔍 Upscale 4x | Tiled 4x UltimateSDUpscale. Asks whether to use the profile's defaults, a custom denoise / tile-ControlNet strength (⚙️ Customize), or a prompt of your own (✏️ Prompt, which first shows the current one for copying, and expires after 10 minutes); asks for confirmation on images that are already large |
+| 🔍 Upscale 4x | Tiled 4x UltimateSDUpscale. Asks whether to use the profile's defaults, a custom denoise / tile-ControlNet strength (⚙️ Customize), or a prompt of your own (✏️ Prompt, which first shows the prompt as you typed it for copying and folds the profile's and character's additions back around what you send, so the upscale still runs on the full prompt; expires after 10 minutes); asks for confirmation on images that are already large |
 | 🩹 Fix Artifact | Paint over anything unwanted (a stray object, a glitch, a watermark) and it is inpainted away. *Needs the relay* |
 | 🪄 Kontext Edit | Describe a change ("make it night", "remove the hat") and FLUX.1 Kontext edits the whole image. Upscale and detailer buttons on the result still use the original checkpoint |
 | ✨ Face Detail | Detects faces, then re-inpaints them at higher detail |
