@@ -3914,7 +3914,7 @@ async def _link_edit_to_result(
     chat_id: int,
     file_id: str,
     *,
-    from_photo: bool,
+    compression_note: str | None = None,
 ) -> bool:
     """Attach the settings of the bot result `message` replies to onto the
     image `message` itself carries — the "edited it in another app, sent it
@@ -3930,7 +3930,10 @@ async def _link_edit_to_result(
     (which belong to the old pixels) don't follow — and marks it
     `TELEGRAM_ONLY_FILENAME_PREFIX`, since the original's `filename` on
     ComfyUI is exactly the unedited image this replaces. No file download
-    happens here: a `file_id` is all `pending_result` stores."""
+    happens here: a `file_id` is all `pending_result` stores.
+    `compression_note`, when given, is the caller's heads-up that this
+    upload path is lossy (photo, sticker) rather than byte-preserving
+    (file)."""
     replied = message.reply_to_message
     if replied is None:
         return False
@@ -3965,11 +3968,8 @@ async def _link_edit_to_result(
         f"edited version.\n\nModel: {params.checkpoint}\n"
         f"Positive:\n{_elide(params.positive_prompt)}"
     )
-    if from_photo:
-        text += (
-            "\n\nℹ️ Sent as a photo, so Telegram compressed it (and capped its size). "
-            "Send it as a file instead for full quality."
-        )
+    if compression_note:
+        text += f"\n\n{compression_note}"
     await message.reply_text(text, reply_markup=_post_process_keyboard(result_id))
     return True
 
@@ -4001,7 +4001,14 @@ async def photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     if await _link_edit_to_result(
-        message, context, chat_id, message.photo[-1].file_id, from_photo=True
+        message,
+        context,
+        chat_id,
+        message.photo[-1].file_id,
+        compression_note=(
+            "ℹ️ Sent as a photo, so Telegram compressed it (and capped its size). "
+            "Send it as a file instead for full quality."
+        ),
     ):
         return
 
@@ -4017,6 +4024,112 @@ async def photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     result = await _run_reporting_errors(
         status_message, "Analysis", "uploaded-image analyze", _download_and_analyze_both()
+    )
+    if result is None:
+        return
+    tags, caption = result
+    await status_message.delete()
+    await _send_tag_and_caption_prompts(
+        message, storage, chat_id, checkpoint, "💬 Qwen-VL caption (deep)", tags, caption
+    )
+
+
+def _flatten_sticker(data: bytes) -> bytes:
+    """Re-encode a sticker's WebP as a PNG flattened onto plain white.
+    Stickers are usually transparent, and PIL's `convert("RGB")` drops the
+    alpha over *black* — WD14 and Qwen-VL then read the black field as part
+    of the picture (and a transparent-background skeleton sticker's own
+    `convert("RGB")` in `normalize_pose_image` would keep its limb colours
+    but turn the transparent field black, failing that check's "skeleton on
+    black" look in the confusing direction). White is the neutral field
+    both analyzers and DWPose handle best. Opaque stickers pass through
+    untouched."""
+    image = Image.open(io.BytesIO(data))
+    image.load()
+    if image.mode == "P":
+        image = image.convert("RGBA")
+    if "A" not in image.getbands():
+        return data
+    flat = Image.new("RGB", image.size, "white")
+    flat.paste(image, (0, 0), image)
+    out = io.BytesIO()
+    flat.save(out, format="PNG")
+    return out.getvalue()
+
+
+async def sticker_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle a sticker sent in the chat — the sticker twin of
+    `photo_message`: download it, flatten any transparency onto white
+    (`_flatten_sticker`), and run the same `_analyze_both_deep` pairing
+    with a "🎨 Generate" button per prompt. Like a photo it also feeds the
+    `/pose` flow (`_consume_pose_upload`) and the edited-image reply link
+    (`_link_edit_to_result`) — sticker files are downloadable by
+    `file_id` like any other Telegram file, so a sticker can *be* the
+    chat's pose. Animated (TGS) and video (WebM) stickers are declined:
+    their bytes aren't a still image either analyzer or DWPose can read.
+    The 512px Telegram downscales every sticker to is a quality ceiling
+    nothing here can undo — worth remembering when a caption on a tiny
+    line-art sticker comes out thin."""
+    settings: Settings = context.bot_data["settings"]
+    if await reject_if_unauthorized(update, settings):
+        return
+
+    message = update.effective_message
+    sticker = message.sticker
+    chat_id = update.effective_chat.id
+    storage: Storage = context.bot_data["storage"]
+    client: ComfyClient = context.bot_data["comfy_client"]
+
+    if sticker.is_animated or sticker.is_video:
+        await message.reply_text(
+            "That's an animated or video sticker — its file isn't a still "
+            "image, so there's nothing for me to analyze or detect a pose in. "
+            "Static stickers work."
+        )
+        return
+
+    status_message = await start_reply_status(context.bot_data, message, "Reading sticker…")
+    source_bytes = await _run_reporting_errors(
+        status_message,
+        "Sticker",
+        "sticker download",
+        _download_telegram_file(context.bot, sticker.file_id),
+    )
+    if source_bytes is None:
+        return
+    try:
+        flat_bytes = await asyncio.to_thread(_flatten_sticker, source_bytes)
+    except Exception:
+        logger.warning("Couldn't decode sticker file", exc_info=True)
+        await status_message.edit_text(
+            "I couldn't read that sticker file — it isn't an image I can decode."
+        )
+        return
+
+    if await _consume_pose_upload(update, context, sticker.file_id, data=flat_bytes):
+        await status_message.delete()
+        return
+
+    if await _link_edit_to_result(
+        message,
+        context,
+        chat_id,
+        sticker.file_id,
+        compression_note=(
+            "ℹ️ Stickers are downscaled to 512×512 by Telegram. For a full-quality "
+            "analysis send the image as a photo or file instead."
+        ),
+    ):
+        await status_message.delete()
+        return
+
+    checkpoint = await _resolve_checkpoint_or_default(message, chat_id, storage, client, context)
+    if checkpoint is None:
+        return
+
+    await status_message.edit_text("Analyzing sticker…")
+    result = await _run_reporting_errors(
+        status_message, "Analysis", "sticker analyze", _analyze_both_deep(flat_bytes, settings)
     )
     if result is None:
         return
@@ -4144,7 +4257,7 @@ async def document_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if await _consume_pose_upload(update, context, document.file_id):
         return
 
-    if await _link_edit_to_result(message, context, chat_id, document.file_id, from_photo=False):
+    if await _link_edit_to_result(message, context, chat_id, document.file_id):
         return
 
     status_message = await message.reply_text("Reading image…", disable_notification=True)
@@ -7567,13 +7680,16 @@ async def pose_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def _consume_pose_upload(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, file_id: str
+    update: Update, context: ContextTypes.DEFAULT_TYPE, file_id: str, *, data: bytes | None = None
 ) -> bool:
     """If this upload is meant as a pose — `/pose` is waiting for one in this
     topic, or it's captioned `/pose` — make it the chat's pose and return
     True. Otherwise False, and `photo_message`/`document_message` carry on
     as usual. A rendered skeleton is used as-is; anything else goes through
-    pose detection (`_set_pose_from_image`) when it's set up."""
+    pose detection (`_set_pose_from_image`) when it's set up. `data` skips
+    the re-download for callers that already hold the bytes (`sticker_message`
+    passes its transparency-flattened copy — the detector needs opaque
+    pixels)."""
     message = update.effective_message
     caption = (message.caption or "").strip().lower()
     captioned = caption == "/pose" or caption.startswith(("/pose ", "/pose@"))
@@ -7583,7 +7699,8 @@ async def _consume_pose_upload(
     chat_id = update.effective_chat.id
     settings: Settings = context.bot_data["settings"]
     storage: Storage = context.bot_data["storage"]
-    data = await _download_telegram_file(context.bot, file_id)
+    if data is None:
+        data = await _download_telegram_file(context.bot, file_id)
     try:
         pose_png = normalize_pose_image(data)
     except PoseImageError as exc:

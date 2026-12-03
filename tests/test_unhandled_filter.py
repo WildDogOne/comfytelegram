@@ -86,7 +86,14 @@ def test_unknown_commands_are_caught(text):
 
 
 def test_non_text_non_photo_messages_are_caught():
-    assert _caught(_message(sticker=MagicMock())) is True
+    assert _caught(_message(voice=MagicMock())) is True
+
+
+def test_stickers_are_left_to_the_sticker_handler():
+    """`filters.STICKER` + `sticker_message` claim these now — a sticker
+    that fell through would get "I didn't understand that" instead of its
+    tag/caption analysis."""
+    assert _caught(_message(sticker=MagicMock())) is False
 
 
 def test_rich_message_prompts_are_left_to_the_real_handler():

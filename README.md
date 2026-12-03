@@ -173,6 +173,7 @@ docker compose up -d --build
 |---|---|
 | *(plain text)* | Generate with the current model and settings |
 | *(photo)* | Analyze it with WD14 tags + a deep Qwen-VL caption, each with a 🎨 Generate button |
+| *(sticker)* | Same analysis — transparency is flattened onto white first; animated/video stickers are skipped |
 | *(PNG sent as a file)* | Re-import an image from its embedded settings (see [Archiving](#archiving-and-re-importing)) |
 | `/model` | Pick a checkpoint (live list from ComfyUI) |
 | `/settings` | Per-chat overrides for cfg, steps, sampler, scheduler, clip skip, size, batch size and prompt prefixes, plus a JPEG/PNG display toggle |
@@ -252,10 +253,11 @@ detailers condition on the global prompt only.
 
 ### Poses
 
-`/pose`, then send a photo or a file: either a picture of people posing,
-whose poses the bot detects, or an OpenPose skeleton (coloured limbs on
-black) to use as-is. (A photo captioned `/pose` does it in one step, and
-"🦴 Copy pose" under an image's "⋯ More" detects the pose in that image.)
+`/pose`, then send a photo, a file or a sticker: either a picture of
+people posing, whose poses the bot detects, or an OpenPose skeleton
+(coloured limbs on black) to use as-is. (A photo captioned `/pose` does it
+in one step, and "🦴 Copy pose" under an image's "⋯ More" detects the pose
+in that image.)
 From then on every image in the chat follows that pose until `/pose off`,
 and takes its aspect ratio at your usual image size. `/pose` on its own
 shows the current one.
@@ -374,9 +376,10 @@ hand bots files over 20 MB, so very large upscales can't be re-imported.
   `OLLAMA_VISION_MODEL` and `OLLAMA_DEEP_VISION_MODEL` first.
 
 Images you generate with the bot use the quick model by default (🔎 Deep
-Analyze is opt-in). Uploaded photos always use the deep model, since they
-don't hold up a generation. A profile's `prompt_style` doesn't pick an
-analyzer. It only decides whether 🔬 Analyze Prompt has tags to check.
+Analyze is opt-in). Uploaded photos and stickers always use the deep model,
+since they don't hold up a generation. A profile's `prompt_style` doesn't
+pick an analyzer. It only decides whether 🔬 Analyze Prompt has tags to
+check.
 
 ## Optional features
 

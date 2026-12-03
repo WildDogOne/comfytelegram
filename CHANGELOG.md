@@ -8,6 +8,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Sticker analysis**: a sticker sent in the chat is now analyzed like a
+  photo — WD14 tags + deep Qwen-VL caption, each with its own "🎨 Generate"
+  button. Its transparent WebP is flattened onto plain white first (both
+  analyzers read black-on-transparent artifacts otherwise), and a sticker
+  can also *be* the `/pose` upload or an edited-image reply link, since
+  sticker files download by `file_id` like any other Telegram file.
+  Animated (TGS) and video (WebM) stickers get a short "not a still image"
+  explanation instead of the generic "I didn't understand that". The 512px
+  Telegram caps every sticker at is the quality ceiling.
+
 - **VRAM-aware batch clamp**: a multi-image generation now asks ComfyUI's
   `/system_stats` how much VRAM is actually free and, when the requested
   `batch_size` is bigger than the GPU can sample at that resolution,

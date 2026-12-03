@@ -66,6 +66,7 @@ from comfytelegram.handlers import (
     rp_cancel_callback,
     rp_command,
     start,
+    sticker_message,
     stop_command,
     stream_cancel_callback,
     stream_command,
@@ -120,8 +121,10 @@ _COMMANDS = (
 #: Matches exactly the messages none of the real handlers can claim: a
 #: `/command` that isn't one of `_COMMANDS` (`filters.COMMAND` keeps it out
 #: of `generate_message`, and no `CommandHandler` wants it), or a message
-#: that's neither text, a photo, nor an image sent as a file (a sticker, a
-#: voice note, a PDF).
+#: that's neither text, a photo, a sticker, nor an image sent as a file (a
+#: voice note, a PDF). Stickers are carved out because `sticker_message`
+#: claims every kind — animated and video stickers included, which it
+#: declines with a reason rather than leaving for this catch-all.
 #: Both used to be dropped in total silence — no reply, no log line, the
 #: bot simply appearing to ignore you. Pairs with `TEXT_CONTENT` rather
 #: than `filters.TEXT` so it stays the exact complement of the real
@@ -142,7 +145,13 @@ _COMMANDS = (
 _UNHANDLED_FILTER = (
     filters.COMMAND
     & ~filters.Regex(rf"^/({'|'.join(name for name, _, _ in _COMMANDS)})(@\w+)?(\s|$)")
-) | ~(TEXT_CONTENT | filters.PHOTO | filters.Document.IMAGE | filters.StatusUpdate.ALL)
+) | ~(
+    TEXT_CONTENT
+    | filters.PHOTO
+    | filters.Sticker.ALL
+    | filters.Document.IMAGE
+    | filters.StatusUpdate.ALL
+)
 
 
 async def _log_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -513,6 +522,11 @@ def build_application(settings: Settings) -> Application:
     # (Telegram re-encodes photos to JPEG), so it may still carry the
     # generation metadata `png_metadata` embeds — see `document_message`.
     application.add_handler(MessageHandler(filters.Document.IMAGE, document_message))
+    # A sticker is analyzed like a photo (its WebP is downloadable by
+    # `file_id`), after flattening transparency onto white — see
+    # `handlers.sticker_message`. `Sticker.ALL` so animated/video stickers
+    # get that explanation instead of the generic "I didn't understand".
+    application.add_handler(MessageHandler(filters.Sticker.ALL, sticker_message))
     application.add_handler(MessageHandler(TEXT_CONTENT & ~filters.COMMAND, generate_message))
 
     # Group -1 runs before the real handlers and, being its own group,
