@@ -324,6 +324,20 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A `<ar:…>` tag written into a 🎨 Paint Regions box reached the model as
+  text**: the two region fields go straight into a region's own
+  `CLIPTextEncode`, and only `<lora:…>` was taken out of them — so CLIP
+  tokenized the literal `<ar:2:3>` (about six junk tokens) into that region's
+  prompt while the size stayed the source image's either way, and Show
+  Prompt's region line plus the 📋 copy text carried it back. It also showed
+  up without being typed there, since those boxes are prefilled from the
+  prompt as typed. Both region fields are stripped now.
+
+- **`/tagcheck` reported its own directives as unknown tags**: a prompt
+  containing `<ar:2:3>` came back with "❌ <ar:2:3> — not a known tag" plus a
+  "did you mean" hint, since only `<lora:…>` was skipped before the token
+  lookup. `<ar:…>` is skipped too now.
+
 - **"🔲 Crop" found nothing to crop on cutouts that had plenty to cut**:
   `build_bg_removal` joins BiRefNet's soft matte straight through, with
   nothing thresholding it, so every cutout carries an invisible haze of alpha

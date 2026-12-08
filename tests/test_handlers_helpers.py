@@ -1442,6 +1442,21 @@ def test_tagcheck_lines_keeps_tags_containing_literal_periods_intact(tag):
     assert lines[-1] == f"✅ {tag} — 500,000 posts (danbooru)"
 
 
+def test_tagcheck_lines_skips_prompt_directives():
+    """`<lora:…>` and `<ar:…>` are directives, not tags — checking them only
+    ever produced a bogus "❌ … not a known tag" with a "did you mean" hint."""
+    tags_db = MagicMock()
+    tags_db.lookup_exact.return_value = None
+    tags_db.search.return_value = []
+    settings = MagicMock(tag_rare_threshold=100)
+
+    lines = _tagcheck_lines(
+        "1girl, <ar:2:3>, <lora:alice:0.7>", [TagSource.DANBOORU], tags_db, settings
+    )
+
+    assert lines == ["❌ 1girl — not a known tag"]
+
+
 def test_strip_prompt_weight_unwraps_an_explicit_weight():
     assert _strip_prompt_weight("(yellow markings:1.2)") == "yellow markings"
 

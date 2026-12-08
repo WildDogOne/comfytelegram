@@ -2810,6 +2810,18 @@ async def _run_paint_regions_job(
         bot, storage, chat_id, message_thread_id, user_id, checkpoint, raw_texts, profiles
     )
     global_text, negative_text, painted_text, rest_text = texts
+    # The two region fields only ever reach `painted_regions` → a region's own
+    # `CLIPTextEncode`, so every prompt directive has to be taken out here —
+    # unlike the global text, which goes through `_resolve_profile_and_prompt`
+    # and is handled there. `<lora:…>` is stripped later by
+    # `resolve_region_loras`; `<ar:…>` is stripped now: this re-run keeps the
+    # painted image's size, so it would be pure noise, and the editor prefills
+    # these boxes from the prompt *as typed*, so a tag the user only wrote on
+    # the global line comes back in a region box anyway.
+    painted_text, rest_text = (
+        strip_aspect_tags(painted_text) or "",
+        strip_aspect_tags(rest_text) or "",
+    )
     try:
         regions = painted_regions(
             result["mask"], painted_text, rest_text, full_params.width, full_params.height
@@ -9146,10 +9158,12 @@ def _tagcheck_lines(
     known tag at all (❌, with a "did you mean" hint when a close match
     turns up). Emphasis syntax (see `_strip_prompt_weight`) is stripped
     before lookup but the token is still displayed as the user wrote it.
-    `<lora:…>` tags aren't tags at all and are skipped. Shared by
-    `tagcheck_command` and `postprocess_callback`'s
-    `SHOW_PROMPT_CALLBACK_KIND` branch."""
+    `<lora:…>` and `<ar:…>` aren't tags at all and are skipped — they're prompt
+    directives, and checking them only ever produced a bogus "❌ <ar:2:3> — not
+    a known tag". Shared by `tagcheck_command` and
+    `postprocess_callback`'s `SHOW_PROMPT_CALLBACK_KIND` branch."""
     prompt_text, _ = extract_lora_tags(prompt_text)
+    prompt_text = strip_aspect_tags(prompt_text) or ""
     tokens = [token for token in (t.strip() for t in _TAG_SPLIT_RE.split(prompt_text)) if token]
     omitted = max(0, len(tokens) - TAGCHECK_TOKEN_LIMIT)
     tokens = tokens[:TAGCHECK_TOKEN_LIMIT]
