@@ -119,6 +119,14 @@ Still open:
   lines currently generates as one plain prompt, tags included.
 - [ ] **Weights in `/settings`**: `regional_base_weight`/
   `regional_region_weight` can only be set in profile JSON for now.
+- [ ] **Re-roll a region's `<ra>`.** "🎨 New Artist" only rewrites the two
+  global prompts: `_can_reroll_artists` hides it for a run whose artists all
+  went into region prompts, and a run that mixed both keeps its region picks
+  untouched (credited and still excluded). Per-region re-rolls need each tag's
+  slots, and those aren't recoverable per region — the snapshot's
+  `raw_positive_prompt` is `format_regional_prompt(...)` output, so its `<ra>`
+  tags can't be matched to a specific box, and reading a drawn fragment back
+  only yields the strength, not the dictionary or post-count floor.
 - [ ] **Region LoRAs: follow-ups.** Shipped (see CHANGELOG): a region's
   `<lora:…>` is applied after generating by a detailer pass over that
   region's character, mask checked in the editor first or run

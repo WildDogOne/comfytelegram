@@ -271,3 +271,87 @@ def test_lookup_exact_resolves_aliases(db: TagDatabase, tmp_path: Path):
     assert result is not None
     assert result.name == "anthro"
     assert result.matched_alias == "antro"
+
+
+# --- random_artists (`<ra>` in a prompt) -----------------------------------------
+
+_BOTH = [TagSource.DANBOORU, TagSource.E621]
+
+
+def _artists(db: TagDatabase, tmp_path: Path, name: str, rows: list[str], source: TagSource):
+    import_csv(db, source, _csv(tmp_path, name, rows))
+
+
+def test_random_artists_draws_only_artists_above_the_floor(db: TagDatabase, tmp_path: Path):
+    _artists(
+        db,
+        tmp_path,
+        "d.csv",
+        [
+            "wlop,1,30000,",
+            "tiny_artist,1,3,",
+            "1girl,0,9000000,",  # general, not an artist
+            "miku,4,500000,",  # character
+        ],
+        TagSource.DANBOORU,
+    )
+    names = {r.name for r in db.random_artists([TagSource.DANBOORU], 1000, 50)}
+    assert names == {"wlop"}
+
+
+def test_random_artists_honours_the_floor_and_source(db: TagDatabase, tmp_path: Path):
+    _artists(db, tmp_path, "d.csv", ["wlop,1,30000,"], TagSource.DANBOORU)
+    _artists(db, tmp_path, "e.csv", ["manmosu_marimo,1,7000,"], TagSource.E621)
+
+    assert [r.name for r in db.random_artists([TagSource.E621], 1000, 5)] == ["manmosu_marimo"]
+    assert [r.name for r in db.random_artists([TagSource.E621], 8000, 5)] == []
+    assert {r.name for r in db.random_artists(_BOTH, 1000, 5)} == {"wlop", "manmosu_marimo"}
+    assert [r.source for r in db.random_artists([TagSource.DANBOORU], 1000, 1)] == ["danbooru"]
+
+
+def test_random_artists_skips_excluded_names(db: TagDatabase, tmp_path: Path):
+    _artists(
+        db,
+        tmp_path,
+        "d.csv",
+        ["wlop,1,30000,", "kurose_makoto,1,30000,"],
+        TagSource.DANBOORU,
+    )
+    first = db.random_artists([TagSource.DANBOORU], 1000, 1, exclude=["wlop"])
+    assert [r.name for r in first] == ["kurose_makoto"]
+    assert db.random_artists([TagSource.DANBOORU], 1000, 1, exclude=["wlop", "kurose_makoto"]) == []
+
+
+def test_random_artists_returns_distinct_rows_and_reports_post_count(
+    db: TagDatabase, tmp_path: Path
+):
+    _artists(
+        db,
+        tmp_path,
+        "d.csv",
+        [f"artist_{i},1,{1000 + i}," for i in range(10)],
+        TagSource.DANBOORU,
+    )
+    rows = db.random_artists([TagSource.DANBOORU], 1000, 10)
+    assert len({r.name for r in rows}) == 10
+    assert rows[0].category == 1 and rows[0].post_count >= 1000
+    # Asking for more than exists just gives what there is.
+    assert len(db.random_artists([TagSource.DANBOORU], 1000, 30)) == 10
+
+
+def test_random_artists_draws_differently_across_calls(db: TagDatabase, tmp_path: Path):
+    _artists(
+        db,
+        tmp_path,
+        "d.csv",
+        [f"artist_{i},1,5000," for i in range(40)],
+        TagSource.DANBOORU,
+    )
+    draws = {db.random_artists([TagSource.DANBOORU], 1000, 1)[0].name for _ in range(20)}
+    assert len(draws) > 1
+
+
+def test_random_artists_ignores_empty_requests(db: TagDatabase, tmp_path: Path):
+    _artists(db, tmp_path, "d.csv", ["wlop,1,30000,"], TagSource.DANBOORU)
+    assert db.random_artists([TagSource.DANBOORU], 1000, 0) == []
+    assert db.random_artists([], 1000, 1) == []

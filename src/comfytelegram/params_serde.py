@@ -71,6 +71,7 @@ def serialize_generation_params(params: GenerationParams) -> dict[str, Any]:
         "detailer_disable_lora": params.detailer_disable_lora,
         "raw_positive_prompt": params.raw_positive_prompt,
         "raw_negative_prompt": params.raw_negative_prompt,
+        "random_artists": list(params.random_artists),
         "regions": [_serialize_region(region) for region in params.regions],
         "regional_base_weight": params.regional_base_weight,
         "regional_region_weight": params.regional_region_weight,
@@ -139,6 +140,7 @@ def deserialize_generation_params(data: dict[str, Any]) -> GenerationParams:
         detailer_disable_lora=data.get("detailer_disable_lora", default("detailer_disable_lora")),
         raw_positive_prompt=data.get("raw_positive_prompt", default("raw_positive_prompt")),
         raw_negative_prompt=data.get("raw_negative_prompt", default("raw_negative_prompt")),
+        random_artists=[name for name in data.get("random_artists", []) if isinstance(name, str)],
         regions=[_deserialize_region(region) for region in data.get("regions", [])],
         regional_base_weight=data.get("regional_base_weight", default("regional_base_weight")),
         regional_region_weight=data.get(

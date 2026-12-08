@@ -268,6 +268,7 @@ def resolve_generation_params(
     extra_negative_prompt: str = "",
     raw_positive_prompt: str = "",
     raw_negative_prompt: str = "",
+    random_artists: list[str] | None = None,
     regions: list[RegionSpec] | None = None,
 ) -> GenerationParams:
     """Combine a model profile's defaults with the user's prompt and any explicit
@@ -284,6 +285,11 @@ def resolve_generation_params(
     `positive_prompt`/`negative_prompt` at all, just the caller's own
     record of what the user actually typed before any profile/character
     prompt got mixed in (see `GenerationParams.raw_positive_prompt`).
+
+    `random_artists` records the artist(s) a `<ra>` tag resolved to for this
+    request (see `artist_refs`) — already appended to `user_prompt` by the
+    caller, so it changes nothing about the graph and only rides along onto the
+    returned `GenerationParams` for the "🎨 Artist" line and the metadata.
 
     Every *active* LoRA's `trigger_words` (default_enabled after `/lora`'s
     own toggle overrides — see the `active_loras` filter below, shared with
@@ -342,6 +348,7 @@ def resolve_generation_params(
         "loras": loras,
         "raw_positive_prompt": raw_positive_prompt,
         "raw_negative_prompt": raw_negative_prompt,
+        "random_artists": list(random_artists or []),
         "regions": [
             replace(region, prompt=join_nonempty([positive_prompt, region.prompt]))
             for region in regions or []

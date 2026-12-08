@@ -1,5 +1,6 @@
-"""Local sqlite tag database for `/tags`/`/tagcheck` search — bulk
-reference data imported wholesale by `scripts/update_tag_db.py`, kept in
+"""Local sqlite tag database for `/tags`/`/tagcheck` search and the `<ra>`
+random-artist picks — bulk reference data imported wholesale by
+`scripts/update_tag_db.py`, kept in
 its own file (`Settings.tags_db_path`) rather than `state.sqlite3`'s
 per-chat mutable state, the same separation `model_profiles/*.json` already
 draws against `storage.py`.
@@ -36,6 +37,12 @@ CREATE TABLE IF NOT EXISTS tag_alias (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tag_alias ON tag_alias(source, alias);
+
+-- `<ra>` random-artist picks filter on exactly these three columns and
+-- nothing else does; without it a pick has to visit every tag row in the
+-- table (~370k) to find the few hundred artist tags a post-count floor
+-- leaves.
+CREATE INDEX IF NOT EXISTS idx_tag_artist ON tag(source, category, post_count);
 
 -- One row per source, written by replace_source — lets a caller (the
 -- startup auto-refresh check in tags/update.py) tell "never imported"
@@ -248,6 +255,47 @@ class TagDatabase:
             if ratio >= _FUZZY_MIN_RATIO:
                 matches.append((ratio, TagResult(TagSource(source), name, category, post_count)))
         return matches
+
+    def random_artists(
+        self,
+        sources: Iterable[TagSource],
+        min_posts: int,
+        count: int,
+        exclude: Iterable[str] = (),
+    ) -> list[TagResult]:
+        """`count` distinct random artist tags (category 1) with at least
+        `min_posts` posts, every qualifying tag equally likely — no
+        popularity weighting, so `min_posts` is the only thing keeping
+        one-hit wonders out of the draw. `exclude` (tag names, as stored:
+        lowercase, underscores) never comes back — an artist the prompt
+        already names, or one an earlier `<ra>` of the same generation
+        picked. Fewer than `count` rows come back when the filter leaves
+        fewer candidates than asked for.
+
+        `ORDER BY RANDOM()` reads the `idx_tag_artist` range, so the sort
+        covers only the qualifying artists (a few hundred at a 1000-post
+        floor, a few thousand at 100) rather than the whole table; the
+        exclusion list is one bound placeholder per name, keeping this one
+        indexed scan with no subquery."""
+        sources = list(sources)
+        if count <= 0 or not sources:
+            return []
+        source_placeholders = ",".join("?" for _ in sources)
+        excluded = [name for name in exclude if name]
+        query = (
+            f"SELECT source, name, category, post_count FROM tag "
+            f"WHERE category = 1 AND source IN ({source_placeholders}) AND post_count >= ?"
+        )
+        args: list[object] = [*[source.value for source in sources], min_posts]
+        if excluded:
+            query += f" AND name NOT IN ({','.join('?' for _ in excluded)})"
+            args.extend(excluded)
+        query += " ORDER BY RANDOM() LIMIT ?"
+        args.append(count)
+        return [
+            TagResult(TagSource(source), name, category, post_count)
+            for source, name, category, post_count in self._conn.execute(query, args)
+        ]
 
     def lookup_exact(self, token: str, sources: Iterable[TagSource]) -> TagResult | None:
         """Exact (case/space-insensitive) match against a tag's own name,

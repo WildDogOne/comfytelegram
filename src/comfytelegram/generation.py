@@ -1065,6 +1065,7 @@ async def generate(
     extra_negative_prompt: str = "",
     raw_positive_prompt: str = "",
     raw_negative_prompt: str = "",
+    random_artists: list[str] | None = None,
     regions: list[RegionSpec] | None = None,
     overrides: dict[str, Any] | None = None,
     on_progress: ProgressCallback | None = None,
@@ -1089,7 +1090,12 @@ async def generate(
     to display. `overrides` wins over both the profile and its own
     defaults (see `resolve_generation_params`) — used by "/stream" to force
     `batch_size=1` per request without touching the chat's persisted
-    `/settings` override. `regions` turns this into an `/rp` regional
+    `/settings` override. `random_artists` is what this call's `<ra>` tags
+    resolved to (see `artist_refs`): the names are already in `user_prompt`/
+    `extra_negative_prompt` — or in a region's prompt, for a `/rp` run — and it
+    only records them on the returned images' `full_params`, so a `/stream`,
+    which re-rolls per image, reports a different artist for each one.
+    `regions` turns this into an `/rp` regional
     generation, with `user_prompt` as the global prompt (see
     `GenerationParams.regions`). `auto_region_loras` then runs every
     region's own `<lora:…>` pass on each image straight away
@@ -1112,6 +1118,7 @@ async def generate(
         extra_negative_prompt=extra_negative_prompt,
         raw_positive_prompt=raw_positive_prompt,
         raw_negative_prompt=raw_negative_prompt,
+        random_artists=random_artists,
         regions=regions,
     )
     if pose_png is not None:

@@ -1443,15 +1443,16 @@ def test_tagcheck_lines_keeps_tags_containing_literal_periods_intact(tag):
 
 
 def test_tagcheck_lines_skips_prompt_directives():
-    """`<lora:…>` and `<ar:…>` are directives, not tags — checking them only
-    ever produced a bogus "❌ … not a known tag" with a "did you mean" hint."""
+    """`<lora:…>`, `<ra>` and `<ar:…>` are directives, not tags — checking
+    them only ever produced a bogus "❌ … not a known tag" with a "did you
+    mean" hint."""
     tags_db = MagicMock()
     tags_db.lookup_exact.return_value = None
     tags_db.search.return_value = []
     settings = MagicMock(tag_rare_threshold=100)
 
     lines = _tagcheck_lines(
-        "1girl, <ar:2:3>, <lora:alice:0.7>", [TagSource.DANBOORU], tags_db, settings
+        "1girl, <ra:0.8:e621>, <ar:2:3>, <lora:alice:0.7>", [TagSource.DANBOORU], tags_db, settings
     )
 
     assert lines == ["❌ 1girl — not a known tag"]
@@ -1522,6 +1523,7 @@ def _pending_result_mock(
     raw_negative: str = "",
     regions: list[RegionSpec] | None = None,
     loras: list[LoraSpec] | None = None,
+    random_artists: list[str] | None = None,
 ) -> MagicMock:
     params = GenerationParams(
         checkpoint="fluffyfurry.safetensors",
@@ -1531,6 +1533,7 @@ def _pending_result_mock(
         raw_negative_prompt=raw_negative,
         regions=regions or [],
         loras=loras or [],
+        random_artists=random_artists or [],
     )
     storage = MagicMock()
     storage.get_pending_result.return_value = {
@@ -1605,6 +1608,36 @@ async def test_show_prompt_never_runs_a_tag_check():
     raw_message = query.message.reply_text.await_args_list[1].args[0]
     assert "not available" in raw_message
     tags_db.lookup_exact.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_show_prompt_names_the_random_artist_under_the_positive_prompt():
+    """The tag is gone from the stored prompt, so Show Prompt is where an
+    archived image's `<ra>` pick is still readable."""
+    query = AsyncMock()
+    query.data = f"pp:{SHOW_PROMPT_CALLBACK_KIND}:abc123"
+    update = MagicMock()
+    update.callback_query = query
+    update.effective_user.id = 1
+
+    profile = ModelProfile(match=["fluffyfurry*"], display_name="x")
+    storage = _pending_result_mock(
+        profile, "fox, (wlop:0.8)", "blurry, fuf", random_artists=["wlop", "fuf"]
+    )
+    context = MagicMock()
+    context.bot_data = {
+        "settings": MagicMock(allowed_user_ids=None, tag_rare_threshold=100),
+        "storage": storage,
+        "comfy_client": _comfy_client_mock(),
+        "profiles": [profile],
+        "tags_db": MagicMock(),
+    }
+
+    await postprocess_callback(update, context)
+
+    prompt_message = query.message.reply_text.await_args_list[0].args[0]
+    assert "Artists: wlop, fuf" in prompt_message
+    assert prompt_message.index("Artists:") < prompt_message.index("Negative:")
 
 
 @pytest.mark.asyncio
@@ -2313,6 +2346,42 @@ async def test_consume_awaiting_upscale_prompt_replaces_the_positive_prompt():
     assert post_process_mock.await_args.kwargs["upscale_negative_prompt_override"] is None
     message.reply_photo.assert_awaited_once()
     storage.store_pending_result.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_consume_awaiting_upscale_prompt_drops_a_random_artist_tag():
+    """An upscale refines the image in front of the user, so `<ra>` is neither
+    rolled nor left to reach CLIP as text — and it's said out loud, since the
+    tag was typed on purpose."""
+    message = AsyncMock()
+    message.text = "a fox, <ra:0.8>"
+    message.message_thread_id = None
+    update = MagicMock()
+    update.effective_message = message
+    update.effective_chat.id = 1
+
+    profile = ModelProfile(match=["*"], display_name="x")
+    storage = _pending_result_mock(profile, "a fox", "blurry")
+    context = _upscale_prompt_context(storage, profile)
+
+    changed_result = GeneratedImage(
+        data=b"upscaled",
+        filename="out.png",
+        full_params=GenerationParams(
+            checkpoint="fluffyfurry.safetensors", positive_prompt="a fox", negative_prompt=""
+        ),
+        unchanged=False,
+    )
+    with patch(
+        "comfytelegram.handlers.post_process", new=AsyncMock(return_value=changed_result)
+    ) as post_process_mock:
+        assert await _consume_awaiting_upscale_prompt(update, context) is True
+
+    override = post_process_mock.await_args.kwargs["upscale_prompt_override"]
+    assert "<ra" not in override
+    assert "a fox" in override
+    replies = [call.args[0] for call in message.reply_text.await_args_list]
+    assert any("ignored <ra>" in reply for reply in replies)
 
 
 @pytest.mark.asyncio

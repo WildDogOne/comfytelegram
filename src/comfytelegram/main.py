@@ -24,6 +24,7 @@ from telegram.request import HTTPXRequest
 from comfytelegram.comfy_client import ComfyClient
 from comfytelegram.fav_menu import FAV_CALLBACK_PREFIX, fav_callback, fav_command, favs_command
 from comfytelegram.handlers import (
+    AGAIN_ARTIST_CALLBACK_PREFIX,
     AGAIN_CALLBACK_PREFIX,
     AGAIN_STREAM_CALLBACK_PREFIX,
     CHARACTER_CALLBACK_PREFIX,
@@ -63,6 +64,7 @@ from comfytelegram.handlers import (
     redo_tweak_callback,
     region_lora_callback,
     reload_command,
+    reroll_artist_callback,
     rp_cancel_callback,
     rp_command,
     start,
@@ -483,6 +485,9 @@ def build_application(settings: Settings) -> Application:
         CallbackQueryHandler(
             stream_from_snapshot_callback, pattern=rf"^{AGAIN_STREAM_CALLBACK_PREFIX}"
         )
+    )
+    application.add_handler(
+        CallbackQueryHandler(reroll_artist_callback, pattern=rf"^{AGAIN_ARTIST_CALLBACK_PREFIX}")
     )
     application.add_handler(
         CallbackQueryHandler(again_callback, pattern=rf"^{AGAIN_CALLBACK_PREFIX}")

@@ -301,31 +301,33 @@ async def test_a_painting_generates_with_the_painted_side_and_its_inverse(storag
 
 
 @pytest.mark.asyncio
-async def test_a_painting_drops_the_aspect_tag_in_its_region_fields(storage):
+async def test_a_painting_drops_the_prompt_directives_in_its_region_fields(storage):
     """The two region boxes go straight into a region's own `CLIPTextEncode`,
-    so an `<ar:…>` written in one reaches the model as literal text — and the
-    editor prefills those boxes from the prompt *as typed*, so a tag written
-    only on the global line turns up in a region box anyway. Pointless here
-    either way: this re-run keeps the painted image's size."""
+    so every prompt directive has to come out of them — and the editor
+    prefills those boxes from the prompt *as typed*, so a tag written only on
+    the global line turns up in a region box anyway. `<ra>` is never rolled
+    here (this re-run reproduces an image that already has its artist), and
+    `<ar:…>` would be pointless: the run keeps the painted image's size."""
     gen, _, _ = await _submit(
         storage,
         {
             "mask": _left_painting(),
-            "positive": "2boys, <ar:2:3>",
-            "negative": "bad hands",
-            "region_prompts": ["red hair, <ar:3:2>", "black hair, <ar:16:9>"],
+            "positive": "2boys, <ra>",
+            "negative": "bad hands, <ra>",
+            "region_prompts": ["red hair, <ra>, <ar:3:2>", "black hair, <ar:16:9>"],
         },
     )
 
     args, kwargs = gen.await_args.args, gen.await_args.kwargs
-    assert "<ar:" not in args[2]
+    assert "<ra>" not in args[2]
+    assert "<ra>" not in kwargs["extra_negative_prompt"]
     painted, rest = kwargs["regions"]
     assert painted.prompt == "red hair"
     assert rest.prompt == "black hair"
     # The source image's own size, untouched by a tag in either box.
     assert (kwargs["overrides"]["width"], kwargs["overrides"]["height"]) == (64, 48)
     # Kept in the copy shown as typed, like `<lora:…>`.
-    assert "<ar:2:3>" in kwargs["raw_positive_prompt"]
+    assert "<ra>" in kwargs["raw_positive_prompt"]
 
 
 @pytest.mark.asyncio

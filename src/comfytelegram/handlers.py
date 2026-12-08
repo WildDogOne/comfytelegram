@@ -45,6 +45,16 @@ from comfytelegram.analysis import (
     analyze_caption_deep,
     analyze_tags,
 )
+from comfytelegram.artist_refs import (
+    ArtistTags,
+    default_tag_sources,
+    extract_artist_tags,
+    has_artist_tags,
+    prompt_artist_names,
+    reroll_artist_tags,
+    roll_artist_tags,
+    strip_artist_tags,
+)
 from comfytelegram.aspect_refs import (
     AspectRatio,
     extract_aspect_tag,
@@ -589,6 +599,12 @@ AGAIN_CALLBACK_PREFIX = "again:"
 #: Registered *before* `AGAIN_CALLBACK_PREFIX` in `main.py` so this longer
 #: prefix wins the callback.
 AGAIN_STREAM_CALLBACK_PREFIX = "again:stream:"
+#: "🎨 New Artist" on the same "Done" message — same `snapshot_id` scoping, but
+#: it re-rolls the `<ra>` artists of that snapshot's prompt
+#: (`reroll_artist_callback`) instead of repeating the artist it drew. Also
+#: shares `AGAIN_CALLBACK_PREFIX`'s handler pattern, so it is registered
+#: before it.
+AGAIN_ARTIST_CALLBACK_PREFIX = "again:artist:"
 GENERATE_FROM_PROMPT_CALLBACK_PREFIX = "genp:"
 STREAM_CANCEL_CALLBACK_DATA = "stream:cancel"
 RP_CANCEL_CALLBACK_DATA = "rp:cancel"
@@ -978,7 +994,7 @@ def _lora_switch_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
-def _again_keyboard(snapshot_id: str) -> InlineKeyboardMarkup:
+def _again_keyboard(snapshot_id: str, reroll_artists: bool = False) -> InlineKeyboardMarkup:
     """Attached to the "Done" status message of every base generation — lets
     the user crank out another batch of the same prompt with one tap instead
     of retyping it or hunting down a specific image's own Regenerate button.
@@ -986,22 +1002,47 @@ def _again_keyboard(snapshot_id: str) -> InlineKeyboardMarkup:
     specific message always repeats the generation it was created from, even
     if a newer one has since happened in the same chat. "▶️ Stream" starts a
     `/stream` run from that same snapshot — same frozen settings, but single
-    images arriving one by one until /stop instead of one more batch."""
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "🔁 Generate Again",
-                    callback_data=f"{AGAIN_CALLBACK_PREFIX}{snapshot_id}",
-                    style=KeyboardButtonStyle.SUCCESS,
-                ),
-                InlineKeyboardButton(
-                    "▶️ Stream",
-                    callback_data=f"{AGAIN_STREAM_CALLBACK_PREFIX}{snapshot_id}",
-                ),
-            ]
-        ]
+    images arriving one by one until /stop instead of one more batch.
+    "🎨 New Artist" only appears for a generation that drew its artists from
+    `<ra>`: repeating one of those otherwise keeps the artist it picked, and
+    the usual reason for repeating it is to see a different one (see
+    `_can_reroll_artists` for which runs that covers)."""
+    row = [
+        InlineKeyboardButton(
+            "🔁 Generate Again",
+            callback_data=f"{AGAIN_CALLBACK_PREFIX}{snapshot_id}",
+            style=KeyboardButtonStyle.SUCCESS,
+        )
+    ]
+    if reroll_artists:
+        row.append(
+            InlineKeyboardButton(
+                "🎨 New Artist",
+                callback_data=f"{AGAIN_ARTIST_CALLBACK_PREFIX}{snapshot_id}",
+            )
+        )
+    row.append(
+        InlineKeyboardButton(
+            "▶️ Stream",
+            callback_data=f"{AGAIN_STREAM_CALLBACK_PREFIX}{snapshot_id}",
+        )
     )
+    return InlineKeyboardMarkup([row])
+
+
+def _can_reroll_artists(full_params: GenerationParams) -> bool:
+    """Whether "🎨 New Artist" has anything to swap in these params: the
+    re-roll rewrites the two *global* prompts, so a `/rp` run whose `<ra>`
+    picks all went into region prompts would only re-run the same artists and
+    gets no button. A run that mixed a global and a region pick does get one —
+    `reroll_artist_tags` swaps the global one and carries the region pick over
+    untouched, credit and exclusion intact."""
+    if not full_params.random_artists:
+        return False
+    in_prompt = prompt_artist_names(full_params.positive_prompt) | prompt_artist_names(
+        full_params.negative_prompt
+    )
+    return any(name in in_prompt for name in full_params.random_artists)
 
 
 def _upscale_confirm_keyboard(result_id: str) -> InlineKeyboardMarkup:
@@ -2814,13 +2855,14 @@ async def _run_paint_regions_job(
     # `CLIPTextEncode`, so every prompt directive has to be taken out here —
     # unlike the global text, which goes through `_resolve_profile_and_prompt`
     # and is handled there. `<lora:…>` is stripped later by
-    # `resolve_region_loras`; `<ar:…>` is stripped now: this re-run keeps the
-    # painted image's size, so it would be pure noise, and the editor prefills
-    # these boxes from the prompt *as typed*, so a tag the user only wrote on
-    # the global line comes back in a region box anyway.
+    # `resolve_region_loras`; `<ar:…>` and `<ra>` are stripped now: this re-run
+    # keeps the painted image's size and its artist, so both would be pure
+    # noise, and the editor prefills these boxes from the prompt *as typed*, so
+    # a tag the user only wrote on the global line comes back in a region box
+    # anyway.
     painted_text, rest_text = (
-        strip_aspect_tags(painted_text) or "",
-        strip_aspect_tags(rest_text) or "",
+        strip_artist_tags(strip_aspect_tags(painted_text)) or "",
+        strip_artist_tags(strip_aspect_tags(rest_text)) or "",
     )
     try:
         regions = painted_regions(
@@ -2828,8 +2870,10 @@ async def _run_paint_regions_job(
         )
         negative_block = f"\n---\n{negative_text}" if negative_text else ""
         # An `<ar:…>` tag is dropped here: this re-run keeps the painted
-        # image's size.
-        profile, effective_prompt, extra_negative, _raw_global, raw_negative, _size = (
+        # image's size. A `<ra>` is dropped for the same reason — the artist
+        # the original image used is already in the stored prompt, and
+        # re-rolling one under a recovered seed would fight it.
+        profile, effective_prompt, extra_negative, _raw_global, raw_negative, _size, _artists = (
             _resolve_profile_and_prompt(
                 chat_id,
                 checkpoint,
@@ -2949,6 +2993,8 @@ async def _run_paint_regions_job(
     await bot.send_message(
         chat_id,
         done_text,
+        # No "🎨 New Artist" here: a `/rp` run's artists went into its region
+        # prompts, not the global one this button would rewrite.
         reply_markup=_again_keyboard(snapshot_id),
         message_thread_id=message_thread_id,
     )
@@ -3091,8 +3137,13 @@ async def _expand_detail_prompt_references(
                 message_thread_id=message_thread_id,
             )
     # The image already has its size; an `<ar:…>` (e.g. kept in the
-    # prefill from the prompt as typed) would only reach CLIP as text.
-    return strip_aspect_tags(positive), strip_aspect_tags(negative)
+    # prefill from the prompt as typed) would only reach CLIP as text. Same
+    # for an `<ra>`: it names no artist here, and a second one would fight the
+    # artist the image was drawn with.
+    return (
+        strip_artist_tags(strip_aspect_tags(positive)),
+        strip_artist_tags(strip_aspect_tags(negative)),
+    )
 
 
 async def poll_inpaint_jobs(application: Application) -> None:
@@ -3273,8 +3324,19 @@ async def _deliver_generation_result(
     )
     await status_message.delete()
     await reply_target.reply_text(
-        f"Done — {len(images)} image(s).", reply_markup=_again_keyboard(snapshot_id)
+        f"Done — {len(images)} image(s).{_artist_report(images[0].full_params.random_artists)}",
+        reply_markup=_again_keyboard(snapshot_id, _can_reroll_artists(images[0].full_params)),
     )
+
+
+def _artist_report(artists: list[str]) -> str:
+    """The "🎨 Artist: …" line appended to a generation's "Done" report — empty
+    unless a `<ra>` picked somebody. Names only, so the line doubles as the
+    answer to "which artist was that?" without the user having to open
+    "🐛 Show Prompt"; the weight the tag asked for is in the prompt itself."""
+    if not artists:
+        return ""
+    return "\n🎨 Artist" + ("s" if len(artists) > 1 else "") + ": " + ", ".join(artists)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3288,7 +3350,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         'send it as a negative instead, e.g. "1girl, outdoors, -blurry, '
         '-watermark". Write $name to insert a saved character or favorite, e.g. '
         '"$alice, $wlop, forest". Add <ar:2:3> (or 16:9, 3:2, …) to pick the '
-        "image's shape.\n\n"
+        "image's shape, or <ra> to draw in some random artist's style "
+        "(<ra:0.8:e621:2000> narrows it down).\n\n"
         "/model — pick a checkpoint\n"
         "/settings — view or change generation defaults for the current model\n"
         "/lora — toggle which of the current model's LoRAs are applied\n"
@@ -3757,13 +3820,13 @@ def _resolve_profile_and_prompt(
     *,
     use_active_character: bool = True,
     references: ReferenceExpander | None = None,
-) -> tuple[ModelProfile, str, str, str | None, str | None, dict[str, int]]:
+) -> tuple[ModelProfile, str, str, str | None, str | None, dict[str, int], ArtistTags]:
     """This chat's profile (with its `/settings` and `/lora` overrides
     applied) plus the active character folded into `prompt_text` via
     `_resolve_effective_prompt` — the shared setup `generate_message` and
     `_run_stream` both need before calling `generate()`. Returns `(profile,
     effective_prompt, extra_negative, raw_positive, raw_negative,
-    size_overrides)`.
+    size_overrides, artist_tags)`.
     `use_active_character=False` skips the active character — `/rp` places
     characters per region with `$name` instead, and folding one into the
     global prompt would put it on every character at once. `references`
@@ -3775,7 +3838,12 @@ def _resolve_profile_and_prompt(
     out too and becomes `size_overrides` — `width`/`height` for
     `generate()`'s `overrides`, empty without one — which also keeps
     `/pose` from reshaping it; a bad one raises `InvalidAspectRatioError`,
-    also an `UnknownReferenceError`."""
+    also an `UnknownReferenceError`. `<ra>` tags (see `artist_refs`) are
+    taken out of both sides and returned as `artist_tags` rather than
+    resolved here: the artist is drawn fresh per generation, so a `/stream`
+    gets a new one for every image, and only the caller knows how many
+    generations it's about to run. A malformed one raises
+    `InvalidArtistTagError`, also an `UnknownReferenceError`."""
     profile = resolve_profile(checkpoint, profiles)
     profile = apply_profile_override(profile, checkpoint, storage.get_override(chat_id, checkpoint))
     profile = apply_lora_overrides(profile, storage.get_lora_overrides(chat_id, checkpoint))
@@ -3804,7 +3872,84 @@ def _resolve_profile_and_prompt(
     extra_negative, negative_aspect = extract_aspect_tag(extra_negative)
     aspect = aspect or negative_aspect
     size_overrides = _aspect_size_overrides(checkpoint, profile, aspect) if aspect else {}
-    return profile, effective_prompt, extra_negative, raw_positive, raw_negative, size_overrides
+    # `<ra>`, last: like `<lora:…>` it has to see the prompt after `$name`
+    # expansion, and the artist it names must not be one the prompt already
+    # carries — which is only knowable once the character and profile text are
+    # in there. Not resolved here, only collected (see the docstring).
+    effective_prompt, positive_artists = extract_artist_tags(effective_prompt)
+    extra_negative, negative_artists = extract_artist_tags(extra_negative)
+    return (
+        profile,
+        effective_prompt,
+        extra_negative,
+        raw_positive,
+        raw_negative,
+        size_overrides,
+        ArtistTags(positive_artists, negative_artists),
+    )
+
+
+def _snapshot_tag_sources(
+    context: ContextTypes.DEFAULT_TYPE,
+    storage: Storage,
+    chat_id: int,
+    full_params: GenerationParams,
+) -> list[TagSource]:
+    """Which dictionary an `<ra>` re-run of a stored snapshot draws from: the
+    checkpoint's profile as this chat currently has it — the same profile
+    `_resolve_profile_and_prompt` builds, and the reason a re-roll of a bare
+    `<ra>` follows a `/settings` dictionary change the way a fresh prompt
+    would."""
+    checkpoint = full_params.checkpoint
+    profile = apply_profile_override(
+        resolve_profile(checkpoint, context.bot_data["profiles"]),
+        checkpoint,
+        storage.get_override(chat_id, checkpoint),
+    )
+    return default_tag_sources(profile.tag_dictionary if profile else None)
+
+
+def _apply_artist_tags(
+    artist_tags: ArtistTags,
+    context: ContextTypes.DEFAULT_TYPE,
+    profile: ModelProfile | None,
+    positive: str,
+    negative: str,
+) -> tuple[str, str, list[str]]:
+    """`positive`/`negative` with a fresh `<ra>` pick appended to each, plus
+    the artists chosen — the names, not the weighted spelling, so
+    `GenerationParams.random_artists` can be shown and re-used as an
+    exclusion. A no-op returning the texts untouched when the prompt has no
+    `<ra>` (`artist_tags` is empty), which is also why the tag database is
+    looked up inside rather than taken by the caller: a prompt without `<ra>`
+    has no business needing one.
+
+    Called once per `generate()`, which is what makes a `/stream` draw a new
+    artist per image. The negative side never gets an artist the positive side
+    just got: `<ra>` on both sides means "draw like this one, unlike that
+    one". Raises `NoArtistCandidatesError`, an `UnknownReferenceError`, for a
+    filter that matches nothing in the tag database."""
+    if not artist_tags:
+        return positive, negative, []
+    tags_db: TagDatabase = context.bot_data["tags_db"]
+    sources = default_tag_sources(profile.tag_dictionary if profile else None)
+    positive_fragment, positive_names = roll_artist_tags(
+        artist_tags.positive,
+        tags_db,
+        sources,
+        exclude_names=prompt_artist_names(positive),
+    )
+    negative_fragment, negative_names = roll_artist_tags(
+        artist_tags.negative,
+        tags_db,
+        sources,
+        exclude_names=prompt_artist_names(negative) | set(positive_names),
+    )
+    return (
+        join_nonempty([positive, positive_fragment]),
+        join_nonempty([negative, negative_fragment]),
+        positive_names + negative_names,
+    )
 
 
 def _aspect_size_overrides(
@@ -3893,7 +4038,7 @@ async def generate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     user_id = update.effective_user.id if update.effective_user else None
     try:
-        profile, effective_prompt, extra_negative, raw_positive, raw_negative, size = (
+        profile, effective_prompt, extra_negative, raw_positive, raw_negative, size, artists = (
             _resolve_profile_and_prompt(
                 chat_id,
                 checkpoint,
@@ -3902,6 +4047,9 @@ async def generate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 profiles,
                 references=_reference_expander(storage, chat_id, user_id),
             )
+        )
+        effective_prompt, extra_negative, artist_names = _apply_artist_tags(
+            artists, context, profile, effective_prompt, extra_negative
         )
     except UnknownReferenceError as exc:
         await message.reply_text(f"⚠️ {exc}")
@@ -3923,6 +4071,7 @@ async def generate_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             extra_negative_prompt=extra_negative,
             raw_positive_prompt=raw_positive,
             raw_negative_prompt=raw_negative,
+            random_artists=artist_names,
             overrides=size or None,
             on_progress=_make_progress_callback(status_message, label=label),
             on_note=_batch_clamp_note(context.bot, chat_id, message.message_thread_id),
@@ -5028,8 +5177,17 @@ async def postprocess_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         regions = "".join(
             f"\n\n[{region.label}]:\n{region.prompt}" for region in full_params.regions
         )
+        # Which `<ra>` picked whom: the tag is gone from the stored prompt, so
+        # without this an archived image's artist is only guessable from the
+        # tag itself sitting in the middle of the positive prompt.
+        artists = (
+            f"\n\nArtist{'s' if len(full_params.random_artists) > 1 else ''}: "
+            + ", ".join(full_params.random_artists)
+            if full_params.random_artists
+            else ""
+        )
         await query.message.reply_text(
-            f"Positive:\n{full_params.positive_prompt}{regions}\n\nNegative:\n{negative}"
+            f"Positive:\n{full_params.positive_prompt}{regions}{artists}\n\nNegative:\n{negative}"
         )
         if full_params.raw_positive_prompt or full_params.raw_negative_prompt:
             copy_text = _raw_prompt_copy_text(
@@ -6244,6 +6402,81 @@ async def again_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await _deliver_generation_result(status_message, query.message, chat_id, storage, images)
 
 
+async def reroll_artist_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Backs the "🎨 New Artist" button — what "🔁 Generate Again" should have
+    been for a `<ra>` run: the same snapshot and the same frozen settings, but
+    with the artist that run drew replaced by a fresh draw instead of repeated.
+    The stored prompt is edited rather than re-resolved from the raw text:
+    `<ra>` is already expanded in it, and re-running the `$name`/LoRA/profile
+    pipeline would let whatever the chat changed since then leak into a
+    snapshot that is meant to be frozen. The previous pick is off the table for
+    the new draw, so tapping it repeatedly keeps finding new artists."""
+    query = update.callback_query
+    settings: Settings = context.bot_data["settings"]
+    user_id = update.effective_user.id if update.effective_user else None
+    if await reject_if_unauthorized_callback(query, user_id, settings):
+        return
+
+    # `again:artist:<id>` — stripped rather than split like `again_callback`,
+    # since this data has three parts and shares `again:`'s handler pattern.
+    snapshot_id = query.data.removeprefix(AGAIN_ARTIST_CALLBACK_PREFIX)
+    storage: Storage = context.bot_data["storage"]
+    snapshot = storage.get_generation_snapshot(snapshot_id)
+    if snapshot is None:
+        await query.answer("That result has expired — generate a new image.", show_alert=True)
+        return
+    full_params = _deserialize_generation_params(snapshot["params"])
+    if not full_params.random_artists:
+        # Only reachable for a snapshot stored before this button existed or a
+        # stale tap: the button is only offered when artists were recorded.
+        await query.answer("That generation didn't pick a random artist.", show_alert=True)
+        return
+
+    await query.answer()
+    chat_id = snapshot["chat_id"]
+    client: ComfyClient = context.bot_data["comfy_client"]
+    try:
+        positive, negative, artists = reroll_artist_tags(
+            full_params.positive_prompt,
+            full_params.negative_prompt,
+            full_params.random_artists,
+            context.bot_data["tags_db"],
+            _snapshot_tag_sources(context, storage, chat_id, full_params),
+            raw_positive=full_params.raw_positive_prompt,
+            raw_negative=full_params.raw_negative_prompt,
+        )
+    except UnknownReferenceError as exc:
+        await query.answer(f"⚠️ {exc}", show_alert=True)
+        return
+
+    status_message = await start_reply_status(context.bot_data, query.message, "Generating… 0%")
+    images = await _run_reporting_errors(
+        status_message,
+        "Generation",
+        "repeat generation",
+        repeat(
+            client,
+            replace(
+                full_params,
+                positive_prompt=positive,
+                negative_prompt=negative,
+                random_artists=artists,
+            ),
+            on_progress=_make_progress_callback(status_message),
+            auto_region_loras=storage.get_region_lora_auto(chat_id),
+            on_stage=_make_stage_callback(status_message),
+            on_note=_batch_clamp_note(
+                context.bot, chat_id, query.message.message_thread_id if query.message else None
+            ),
+            profiles=context.bot_data["profiles"],
+        ),
+    )
+    if images is None:
+        return
+
+    await _deliver_generation_result(status_message, query.message, chat_id, storage, images)
+
+
 async def stream_from_snapshot_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Backs the "▶️ Stream" button on a generation's "Done" message — starts
     a `/stream` run from *this specific message's* snapshot, the same
@@ -6291,7 +6524,9 @@ async def _start_snapshot_stream(
     same synchronous reservation so a second tap can't start a parallel
     stream. Each iteration is `repeat()` on the snapshot's params with a
     forced-fresh seed (`seed=None`, which serialization never carried
-    anyway) and `batch_size=1`."""
+    anyway) and `batch_size=1`, and re-rolls the snapshot's `<ra>` artists
+    the way `_run_stream` does — the snapshot freezes the prompt around the
+    artist, not the artist itself."""
     active_streams: dict[int, asyncio.Task] = context.bot_data.setdefault("active_streams", {})
     if chat_id in active_streams and not active_streams[chat_id].done():
         await message.reply_text("A stream is already running in this chat — /stop it first.")
@@ -6300,6 +6535,44 @@ async def _start_snapshot_stream(
     client: ComfyClient = context.bot_data["comfy_client"]
     storage: Storage = context.bot_data["storage"]
     single_params = replace(full_params, batch_size=1)
+    tag_sources = _snapshot_tag_sources(context, storage, chat_id, full_params)
+    # A `/rp` snapshot's artists sit in its region prompts, which a re-roll
+    # can't reach, so that stream repeats them like any other repeat does.
+    rerollable = _can_reroll_artists(single_params)
+
+    def rerolled_params() -> GenerationParams:
+        """This iteration's params: the snapshot's, with a fresh `<ra>` artist
+        drawn into the global prompts."""
+        if not rerollable:
+            return single_params
+        positive, negative, artists = reroll_artist_tags(
+            single_params.positive_prompt,
+            single_params.negative_prompt,
+            single_params.random_artists,
+            context.bot_data["tags_db"],
+            tag_sources,
+            raw_positive=single_params.raw_positive_prompt,
+            raw_negative=single_params.raw_negative_prompt,
+        )
+        return replace(
+            single_params,
+            positive_prompt=positive,
+            negative_prompt=negative,
+            random_artists=artists,
+        )
+
+    if rerollable:
+        # Drawn once here only to report a `<ra>` filter that matches nothing
+        # before the stream starts — the tag database refreshes on its own, so
+        # a floor that was fine when the snapshot was taken may not be now, and
+        # `_stream_images` can only end that as an "unexpected error". Same
+        # reason `_run_stream` pre-rolls.
+        try:
+            rerolled_params()
+        except UnknownReferenceError as exc:
+            await message.reply_text(f"⚠️ {exc}")
+            return
+
     # Read once, at tap time, rather than per iteration: like the snapshot's
     # params, the whole run should reflect the settings as they were when the
     # button was pressed, so flipping the setting mid-stream doesn't silently
@@ -6309,7 +6582,7 @@ async def _start_snapshot_stream(
     def next_images(status: Status, label: str) -> Awaitable[list[GeneratedImage]]:
         return repeat(
             client,
-            single_params,
+            rerolled_params(),
             seed=None,
             on_progress=_make_progress_callback(status, label=label),
             auto_region_loras=auto_region_loras,
@@ -6565,10 +6838,13 @@ async def _generate_regional(
     expanded_negative_block = f"\n---\n{expanded.negative}" if expanded.negative else ""
     global_text = expanded.global_prompt + expanded_negative_block
     try:
-        profile, effective_prompt, extra_negative, _raw_global, raw_negative, size = (
+        profile, effective_prompt, extra_negative, _raw_global, raw_negative, size, artists = (
             _resolve_profile_and_prompt(
                 chat_id, checkpoint, global_text, storage, profiles, use_active_character=False
             )
+        )
+        effective_prompt, extra_negative, artist_names = _apply_artist_tags(
+            artists, context, profile, effective_prompt, extra_negative
         )
         # A region's own `<lora:…>` is applied after sampling, by a
         # detailer pass over that region (see `generation.apply_region_lora`).
@@ -6579,6 +6855,29 @@ async def _generate_regional(
             region_prompt, region_aspect = extract_aspect_tag(region.prompt)
             if region_aspect is not None and not size:
                 size = _aspect_size_overrides(checkpoint, profile, region_aspect)
+            # `<ra>` on a region line picks that region's artist — which is
+            # the point of a region, one subject per box. Never one the global
+            # prompt or an earlier region already got.
+            region_prompt, region_artists = extract_artist_tags(region_prompt)
+            if region_artists:
+                region_fragment, region_names = roll_artist_tags(
+                    region_artists,
+                    context.bot_data["tags_db"],
+                    default_tag_sources(profile.tag_dictionary if profile else None),
+                    # The global prompt's own artists are excluded too, not just
+                    # the ones rolled so far: a region drawing an artist the
+                    # global line already names by hand would put that artist on
+                    # both characters, and "🎨 New Artist" would then find it in
+                    # the global prompt and delete something the user typed.
+                    exclude_names=(
+                        prompt_artist_names(region_prompt)
+                        | prompt_artist_names(effective_prompt)
+                        | prompt_artist_names(extra_negative)
+                        | set(artist_names)
+                    ),
+                )
+                artist_names += region_names
+                region_prompt = join_nonempty([region_prompt, region_fragment])
             region_prompt, region_loras = resolve_region_loras(region_prompt, profile)
             regions.append(replace(region, prompt=region_prompt, loras=region_loras))
     except UnknownReferenceError as exc:
@@ -6608,6 +6907,7 @@ async def _generate_regional(
             extra_negative_prompt=join_nonempty([extra_negative, references.negatives]),
             raw_positive_prompt=format_regional_prompt(raw_global, parsed.regions),
             raw_negative_prompt=raw_negative,
+            random_artists=artist_names,
             regions=regions,
             overrides=size or None,
             on_progress=_make_progress_callback(status_message, label=label),
@@ -6998,6 +7298,16 @@ async def _consume_awaiting_upscale_prompt(
     # `<ar:…>` is meaningless for an upscale — the pixel dimensions are the
     # source's times 4, whatever the tag says.
     raw = strip_aspect_tags(raw) or ""
+    # An `<ra>` is dropped rather than rolled: this pass refines the image the
+    # user is looking at, and sliding some other artist's style into it isn't
+    # what a re-upscale asks for. Told out loud like the `<lora:…>` case below,
+    # since the tag was typed on purpose.
+    raw_artist_tags = has_artist_tags(raw)
+    raw = strip_artist_tags(raw) or ""
+    if raw_artist_tags:
+        await message.reply_text(
+            "An upscale keeps the artist the image was made with — ignored <ra>."
+        )
     # `<lora:…>` tags are taken out rather than left in the text: this pass
     # reuses the LoRAs the image was generated with (that's what makes the
     # refinement match), and raw "<lora:foo>" sitting in a CLIPTextEncode
@@ -8647,7 +8957,10 @@ async def _run_pose_strength_redo(
         else f"Done — pose strength {strength:g}, but on a new seed: couldn't recover "
         "the original image's, so more than the pose strength changed. "
     ) + f"🔁 Generate Again tries {full_params.batch_size} new one(s) at this strength."
-    await anchor.reply_text(done_text, reply_markup=_again_keyboard(snapshot_id))
+    await anchor.reply_text(
+        done_text,
+        reply_markup=_again_keyboard(snapshot_id, _can_reroll_artists(image.full_params)),
+    )
 
 
 def _make_cancel_callback(
@@ -8730,7 +9043,7 @@ async def _run_stream(
 
         user_id = message.from_user.id if message.from_user else None
         try:
-            profile, effective_prompt, extra_negative, raw_positive, raw_negative, size = (
+            profile, effective_prompt, extra_negative, raw_positive, raw_negative, size, artists = (
                 _resolve_profile_and_prompt(
                     chat_id,
                     checkpoint,
@@ -8740,6 +9053,11 @@ async def _run_stream(
                     references=_reference_expander(storage, chat_id, user_id),
                 )
             )
+            # Rolled once here only to report a bad `<ra>` before the stream
+            # starts — an empty result would otherwise surface as a stopped
+            # stream, not a prompt error. The roll `next_images` actually uses
+            # happens per image below.
+            _apply_artist_tags(artists, context, profile, effective_prompt, extra_negative)
         except UnknownReferenceError as exc:
             await message.reply_text(f"⚠️ {exc}")
             release_slot()
@@ -8758,15 +9076,21 @@ async def _run_stream(
 
     def next_images(status: Status, label: str) -> Awaitable[list[GeneratedImage]]:
         """`label` is the loop's "Streaming n/100" (plus pose suffix), passed
-        in by `_stream_images` so the throttled step edits match it."""
+        in by `_stream_images` so the throttled step edits match it. A `<ra>`
+        is re-rolled for every image — the point of a stream is to see
+        variations, and one artist for all 100 is the opposite of that."""
+        prompt, negative, artist_names = _apply_artist_tags(
+            artists, context, profile, effective_prompt, extra_negative
+        )
         return generate(
             client,
             checkpoint,
-            effective_prompt,
+            prompt,
             profile,
-            extra_negative_prompt=extra_negative,
+            extra_negative_prompt=negative,
             raw_positive_prompt=raw_positive,
             raw_negative_prompt=raw_negative,
+            random_artists=artist_names,
             overrides={**size, "batch_size": 1},
             on_progress=_make_progress_callback(status, label=label),
             pose_png=pose_png,
@@ -9158,12 +9482,12 @@ def _tagcheck_lines(
     known tag at all (❌, with a "did you mean" hint when a close match
     turns up). Emphasis syntax (see `_strip_prompt_weight`) is stripped
     before lookup but the token is still displayed as the user wrote it.
-    `<lora:…>` and `<ar:…>` aren't tags at all and are skipped — they're prompt
-    directives, and checking them only ever produced a bogus "❌ <ar:2:3> — not
-    a known tag". Shared by `tagcheck_command` and
+    `<lora:…>`, `<ra>` and `<ar:…>` aren't tags at all and are skipped —
+    they're prompt directives, and checking them only ever produced a bogus
+    "❌ <ar:2:3> — not a known tag". Shared by `tagcheck_command` and
     `postprocess_callback`'s `SHOW_PROMPT_CALLBACK_KIND` branch."""
     prompt_text, _ = extract_lora_tags(prompt_text)
-    prompt_text = strip_aspect_tags(prompt_text) or ""
+    prompt_text = strip_artist_tags(strip_aspect_tags(prompt_text)) or ""
     tokens = [token for token in (t.strip() for t in _TAG_SPLIT_RE.split(prompt_text)) if token]
     omitted = max(0, len(tokens) - TAGCHECK_TOKEN_LIMIT)
     tokens = tokens[:TAGCHECK_TOKEN_LIMIT]

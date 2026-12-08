@@ -273,6 +273,16 @@ class GenerationParams:
     #: before this field existed.
     raw_positive_prompt: str = ""
     raw_negative_prompt: str = ""
+    #: The artist(s) a `<ra>` tag resolved to for this request (see
+    #: `artist_refs`), in pick order and as bare tag names — the weight the tag
+    #: asked for is in `positive_prompt`/`negative_prompt`, the tag itself is
+    #: gone from both, so without this the only way to tell would be diffing
+    #: the prompt against `raw_positive_prompt`. Nothing builds the graph from
+    #: it: it rides along for the "🎨 Artist" line and "🐛 Show Prompt", and
+    #: through `params_serde` into `pending_result` and the PNG chunk so an
+    #: archived image keeps the credit. Empty for a prompt with no `<ra>` (and
+    #: for rows serialized before the field existed).
+    random_artists: list[str] = field(default_factory=list)
     #: Regional prompting: each region's prompt applies only inside its own
     #: box, on top of `positive_prompt` (the global prompt, which still
     #: covers the whole image — and is already prepended to each region's

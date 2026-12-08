@@ -226,6 +226,34 @@ part or any region line) and inside a saved favorite, and **🔁 Generate
 Again** keeps the size. It wins over a `/pose` skeleton's shape, with a
 note when the two disagree.
 
+`<ra>` drops in a random artist, drawn from the same danbooru/e621 tag
+database `/tags` reads: `1girl, <ra>, forest`. Everything after the name is
+optional, in this order — `<ra:0.8>` sets how hard it pushes (it's an ordinary
+tag, so that becomes `(wlop:0.8)` in the prompt), `<ra:0.8:e621>` draws only
+from that dictionary's artists, and `<ra:0.8:e621:2000>` only from artists with
+at least 2000 posts. Leave a slot empty to keep its default: `<ra:::2000>`.
+`<random_artist:…>` is the long spelling.
+
+The post-count floor defaults to 1000 — below a few hundred posts a booru
+artist tag is an account your checkpoint has barely seen, so a bare `<ra>`
+would be a weight on a token that means nothing. The dictionary defaults to
+what your model's profile says (`tag_dictionary`), or both. `/tags wlop`
+shows an artist's post count if you want to look around first.
+
+Every `<ra>` picks a different artist and never one the prompt already names;
+`<ra>` in the negative part pushes against an artist instead, never the one the
+positive side got. The pick is made per *generation*, so `/stream` gets a new
+artist for every image while **🔁 Generate Again** repeats the one it just
+showed you — that's what **🎨 New Artist**, next to it, is for: same prompt,
+same settings, somebody else's style, and it never re-picks an artist that run
+already used. **▶️ Stream** from that same message draws a new one per image
+like `/stream` does. A region line can carry its own `<ra>`, so each of two
+characters gets a different style (a region's own `<ra>` is picked with the
+region run, so **🎨 New Artist** leaves it alone — a run that only used region
+`<ra>` tags gets no such button at all). The artist(s) are named in the "Done"
+reply, in **🐛 Show Prompt**, and in the downloaded PNG's metadata. An upscale
+and "✏️ Detail Prompt" ignore it — those work on the image you already have.
+
 ### Regional prompts
 
 ```

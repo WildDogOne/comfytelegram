@@ -99,10 +99,10 @@ def test_size_keeps_the_pixel_count_and_snaps_to_64():
 
 
 def test_resolve_profile_and_prompt_turns_the_tag_into_a_size(storage):
-    *_, size = _resolve_profile_and_prompt(1, "ckpt", "1girl", storage, [_profile()])
+    *_, size, _ = _resolve_profile_and_prompt(1, "ckpt", "1girl", storage, [_profile()])
     assert size == {}
 
-    _, effective, _, raw_positive, _, size = _resolve_profile_and_prompt(
+    _, effective, _, raw_positive, _, size, _ = _resolve_profile_and_prompt(
         1, "ckpt", "1girl, <ar:2:3>", storage, [_profile()]
     )
     assert effective == "1girl"
@@ -114,7 +114,7 @@ def test_a_favorite_can_carry_the_tag(storage):
     from comfytelegram.handlers import _reference_expander
 
     storage.save_favorite(7, "portrait", "misc", "<ar:2:3>, upper body")
-    *_, size = _resolve_profile_and_prompt(
+    *_, size, _ = _resolve_profile_and_prompt(
         1,
         "ckpt",
         "1girl, $portrait",

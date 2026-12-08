@@ -8,6 +8,34 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Random artist tag `<ra>`**: a prompt can ask for a style without naming
+  one — `1girl, <ra>, forest` draws an artist from the danbooru/e621 tag
+  database `/tags` already reads (category "artist"). Everything after the
+  name is optional, in order: `<ra:0.8>` sets the prompt weight (an artist
+  tag is an ordinary tag, so it lands as `(wlop:0.8)`; a name with
+  parentheses of its own gets the `[tsukudani_(coke-buta):0.6]` spelling,
+  which can't nest), `<ra:0.8:e621>` narrows it to one dictionary, and
+  a final number sets the minimum post count — default 1000, because below a
+  few hundred posts an artist tag is an account the checkpoint has barely
+  seen. `<random_artist:…>` is the long form, and an empty slot keeps its
+  default (`<ra:::2000>`). Each `<ra>` picks a different artist, never one
+  the prompt already names; the negative side gets its own artist, never the
+  positive's. The pick is made per generation, so `/stream` draws a new
+  artist for every image, and a `/rp` region line can carry one per
+  character. Whoever was picked is named in the "Done" reply, in "🐛 Show
+  Prompt", and in the downloaded PNG's metadata; an upscale says out loud that
+  it's ignoring the tag, and "✏️ Detail Prompt" quietly drops it — both work on
+  the image you already have. A run
+  that used one gets a "🎨 New Artist" button beside "🔁 Generate Again" —
+  same frozen settings, a different artist, and the pick that run already
+  made is excluded so tapping it again keeps finding new ones. It edits the
+  stored prompt rather than re-resolving the raw text (`reroll_artist_tags`
+  finds the old artist and the weight it was drawn at), so nothing the chat
+  changed since then leaks into a snapshot that is meant to be frozen;
+  "▶️ Stream" on such a snapshot draws a fresh artist per image the same way.
+  Backed by a new `TagDatabase.random_artists` and an `idx_tag_artist` index,
+  so a draw reads only the qualifying artists instead of all ~370k tag rows.
+
 - **Sticker analysis**: a sticker sent in the chat is now analyzed like a
   photo — WD14 tags + deep Qwen-VL caption, each with its own "🎨 Generate"
   button. Its transparent WebP is flattened onto plain white first (both
@@ -324,6 +352,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A `/rp` region's `<ra>` could draw an artist the global line already
+  names**: the region roll excluded that region's own tags and the artists
+  earlier regions had got, but not the global prompt's — so
+  `1girl, wlop` + `[left] red hair, <ra>` could put `wlop` on both characters,
+  the opposite of "never one the prompt already names". It showed up twice:
+  the "🎨 Artist" credit named the hand-typed one, and the new "🎨 New
+  Artist" then deleted the tag the user had written instead of the rolled
+  fragment. The global prompt, both sides, is excluded from a region roll now.
+
 - **A `<ar:…>` tag written into a 🎨 Paint Regions box reached the model as
   text**: the two region fields go straight into a region's own
   `CLIPTextEncode`, and only `<lora:…>` was taken out of them — so CLIP
@@ -331,12 +368,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   prompt while the size stayed the source image's either way, and Show
   Prompt's region line plus the 📋 copy text carried it back. It also showed
   up without being typed there, since those boxes are prefilled from the
-  prompt as typed. Both region fields are stripped now.
+  prompt as typed. Both `<ar:…>` and the new `<ra>` are stripped from the
+  region fields now.
 
 - **`/tagcheck` reported its own directives as unknown tags**: a prompt
   containing `<ar:2:3>` came back with "❌ <ar:2:3> — not a known tag" plus a
   "did you mean" hint, since only `<lora:…>` was skipped before the token
-  lookup. `<ar:…>` is skipped too now.
+  lookup. `<ar:…>` and the new `<ra>` are skipped too now.
 
 - **"🔲 Crop" found nothing to crop on cutouts that had plenty to cut**:
   `build_bg_removal` joins BiRefNet's soft matte straight through, with
