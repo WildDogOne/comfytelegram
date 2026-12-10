@@ -13,6 +13,7 @@ from comfytelegram.artist_refs import (
     InvalidArtistTagError,
     NoArtistCandidatesError,
     artist_tag_text,
+    bake_artist_tags,
     default_tag_sources,
     drop_artist_names,
     extract_artist_tags,
@@ -350,6 +351,22 @@ def test_apply_artist_tags_appends_to_both_sides_and_keeps_them_apart(storage, t
     assert names[0] != names[1]
     assert names[0] in positive and names[1] in negative
     assert ":0.8)" in positive or ":0.8]" in positive
+
+
+def test_the_negative_side_never_pushes_against_an_artist_the_positive_names(storage, tags_db):
+    """`wlop` written by hand on the positive line is off the table for the
+    negative `<ra>` too — pushing against the style the positive side is asking
+    for is a contradiction, and one name on both sides also makes it ambiguous
+    later which token a `<ra>` added."""
+    *_, artists = _resolve_profile_and_prompt(
+        1, "ckpt", "1girl, wlop, <ra>\n---\nlowres, <ra>", storage, [_profile()]
+    )
+
+    _, _, names = _apply_artist_tags(
+        artists, _context(storage, tags_db), _profile(), "1girl, wlop", "lowres"
+    )
+
+    assert len(names) == 2 and "wlop" not in names
 
 
 def test_apply_artist_tags_is_a_noop_without_a_tag(storage, tags_db):
@@ -839,6 +856,70 @@ async def test_a_snapshot_stream_reports_a_filter_that_stopped_matching(storage,
     repeat.assert_not_called()
     assert context.bot_data["active_streams"] == {}
     assert "999999" in message.reply_text.await_args.args[0]
+
+
+# --- baking the pick back into a prompt (what an editor gets prefilled) ---------
+
+
+def test_baking_puts_the_artist_where_the_tag_was():
+    assert (
+        bake_artist_tags("1girl, <ra>, forest", "1girl, forest, wlop", ["wlop"])
+        == "1girl, wlop, forest"
+    )
+
+
+def test_baking_keeps_the_weight_the_artist_was_drawn_at():
+    assert (
+        bake_artist_tags("1girl, <ra>, forest", "1girl, forest, (wlop:0.8)", ["wlop"])
+        == "1girl, (wlop:0.8), forest"
+    )
+
+
+def test_baking_writes_a_parenthesised_name_the_bracket_way():
+    assert (
+        bake_artist_tags(
+            "1girl, <ra>", "1girl, [tsukudani_(coke-buta):0.6]", ["tsukudani_(coke-buta)"]
+        )
+        == "1girl, [tsukudani_(coke-buta):0.6]"
+    )
+
+
+def test_baking_takes_each_artist_from_the_prompt_it_was_drawn_into():
+    """A `/rp` region's stored prompt starts with the whole global prompt, so
+    the caller pairs a region line against the artists that leaves the global
+    pick out — and the region's own artist is what comes back."""
+    baked = bake_artist_tags("red hair, <ra>", "masterpiece, 2boys, wlop, red hair, fuf", ["fuf"])
+
+    assert baked == "red hair, fuf"
+
+
+def test_baking_refuses_to_pair_when_the_counts_disagree():
+    """A `$name` or favorite can carry its own `<ra>`, and the raw text shows
+    references unexpanded — so the tags the user can see no longer line up with
+    the picks made. Positional pairing would then hand their visible tag
+    somebody else's artist, so every tag just comes out."""
+    baked = bake_artist_tags(
+        "$alice, <ra>", "long hair, x_artist, a_artist", ["x_artist", "a_artist"]
+    )
+
+    assert baked == "$alice"
+
+
+def test_baking_replaces_the_tags_in_order():
+    assert (
+        bake_artist_tags("a, <ra>, b, <ra>, c", "a, b, c, wlop, fuf", ["wlop", "fuf"])
+        == "a, wlop, b, fuf, c"
+    )
+
+
+def test_baking_drops_a_tag_with_no_artist_behind_it():
+    """An image generated before the tag existed, or a pick that never got
+    recorded — better than handing the editor a literal `<ra>`."""
+    assert bake_artist_tags("1girl, <ra>, forest", "1girl, forest", []) == "1girl, forest"
+
+
+def test_baking_leaves_a_prompt_without_the_tag_alone():
+    assert bake_artist_tags("1girl, wlop", "1girl, wlop", ["wlop"]) == "1girl, wlop"
 
 
 # --- metadata round-trip --------------------------------------------------------

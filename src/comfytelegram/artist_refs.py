@@ -296,6 +296,44 @@ def drop_artist_names(
     return ", ".join(kept), dropped
 
 
+def bake_artist_tags(raw: str, sampled: str, artists: Sequence[str]) -> str:
+    """`raw` — a prompt as the user typed it, `<ra>` still in it — with each tag
+    replaced by the artist that run actually drew *in that tag's place*, at the
+    weight it was drawn with. `sampled` is the prompt that went to CLIP for this
+    image (`GenerationParams.positive_prompt`, or one region's
+    `RegionSpec.prompt`), which is where the pick and its weight live: the
+    artists it names out of `artists` go in in order, first tag to first
+    artist, so a regional image puts each region's own artist in its own box.
+
+    This is for handing a prompt to something the *user edits* — an
+    inpaint_relay editor field — where `<ra>` is neither editable nor
+    meaningful: the draw already happened, and who it drew is the answer that
+    belongs there. A tag with no artist behind it (an image generated before
+    this tag existed, or a pick that wasn't recorded) comes out instead of
+    staying as literal text."""
+    if not has_artist_tags(raw):
+        return raw
+    _, dropped = drop_artist_names(sampled, artists)
+    # Positional pairing is only trustworthy when the tags in `raw` and the
+    # picks in `sampled` are the same count. They differ when a `$name` or
+    # favorite carries its own `<ra>` — the raw text shows references
+    # unexpanded — and pairing by position then hands the user's visible tag
+    # somebody else's artist. Rather than a wrong artist, every tag goes the
+    # "no artist behind it" way out.
+    if len(dropped) != len(list(ARTIST_TAG_RE.finditer(raw))):
+        dropped = []
+    picks = iter(artist_tag_text(name, strength) for name, strength in dropped)
+    fragments: list[str] = []
+
+    def _substitute(_match: re.Match[str]) -> str:
+        fragment = next(picks, "")
+        fragments.append(fragment)
+        return fragment
+
+    baked = ARTIST_TAG_RE.sub(_substitute, raw)
+    return tidy_commas(baked) if "" in fragments else baked
+
+
 def _reroll_specs(
     raw: str | None, count: int, dropped: Sequence[tuple[str, float | None]]
 ) -> list[ArtistTag]:

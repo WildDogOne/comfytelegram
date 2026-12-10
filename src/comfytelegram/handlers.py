@@ -47,7 +47,9 @@ from comfytelegram.analysis import (
 )
 from comfytelegram.artist_refs import (
     ArtistTags,
+    bake_artist_tags,
     default_tag_sources,
+    drop_artist_names,
     extract_artist_tags,
     has_artist_tags,
     prompt_artist_names,
@@ -2671,6 +2673,21 @@ async def _process_one_inpaint_job(
     )
 
 
+def _relay_prompt_text(raw: str | None, sampled: str, artists: list[str]) -> str:
+    """Prompt text to pre-fill an inpaint_relay editor field with. Still the
+    prompt *as typed* — every relay flow re-resolves the profile on the way
+    back, so a fully resolved one would come back with its prefixes twice — but
+    with two things done to it first. A `<ra>` becomes the artist it drew for
+    this image, in the tag's own place and at the weight it was drawn with: the
+    editor is where the user edits the prompt, and a bare `<ra>` there shows
+    them neither who was used nor anything they can change. And `<ar:…>` comes
+    out — every relay flow keeps the image's own size, so the tag would only be
+    dropped again on the way back."""
+    if not raw:
+        return ""
+    return strip_aspect_tags(bake_artist_tags(raw, sampled, artists)) or ""
+
+
 def _paint_regions_meta(
     full_params: GenerationParams,
     storage: Storage,
@@ -2685,7 +2702,9 @@ def _paint_regions_meta(
     into the whole-image part and its two regions — first region first,
     matching the painted side `_paint_regions_initial_mask` draws in. The
     raw text, not `full_params.positive_prompt`: the run re-resolves the
-    profile, so a resolved prompt would come back with its prefixes twice."""
+    profile, so a resolved prompt would come back with its prefixes twice —
+    with the `<ra>`/`<ar:…>` handling of `_relay_prompt_text` applied to each
+    field."""
     global_prompt = full_params.raw_positive_prompt or ""
     region_prompts = ["", ""]
     if is_regional_prompt(global_prompt):
@@ -2697,11 +2716,32 @@ def _paint_regions_meta(
             global_prompt = parsed.global_prompt
             region_prompts = [region.prompt for region in parsed.regions]
     live_profile = resolve_profile(full_params.checkpoint, profiles)
+    artists = full_params.random_artists
+    # A stored region prompt starts with the whole resolved global prompt
+    # (`resolve_generation_params` prepends it), so the *global* pick is in
+    # every region prompt too. Handed straight to `bake_artist_tags`, a region
+    # line's single `<ra>` would then bake to the global artist — the global
+    # box and the region box showing the same person and the region's own
+    # artist vanishing. The artists the global box already consumed come out of
+    # the list the regions pair against.
+    _, global_found = drop_artist_names(full_params.positive_prompt, artists)
+    region_artists = [name for name in artists if name not in {n for n, _ in global_found}]
     return {
         "mode": "regions",
-        "positive": global_prompt,
-        "negative": full_params.raw_negative_prompt or "",
-        "regions": region_prompts,
+        "positive": _relay_prompt_text(global_prompt, full_params.positive_prompt, artists),
+        "negative": _relay_prompt_text(
+            full_params.raw_negative_prompt, full_params.negative_prompt, artists
+        ),
+        # Each region's own artist comes out of that region's resolved prompt,
+        # so a regional image puts every region's artist back in its own box.
+        "regions": [
+            _relay_prompt_text(
+                region_text,
+                full_params.regions[index].prompt if index < len(full_params.regions) else "",
+                region_artists,
+            )
+            for index, region_text in enumerate(region_prompts)
+        ],
         "readonly": {
             "text": (
                 f"Same checkpoint, size ({full_params.width}×{full_params.height}) and, "
@@ -3023,11 +3063,18 @@ def _detail_prompt_prefill(full_params: GenerationParams) -> dict[str, str]:
     typed for this image (see `_detail_prefill_is_raw`), so the profile
     prefixes, the active character and the LoRAs' trigger words aren't
     there to be pruned — `_build_typed_detail_prompt` adds the prefixes and
-    trigger words back on submission, like for a typed prompt."""
+    trigger words back on submission, like for a typed prompt. With the
+    `<ra>`/`<ar:…>` handling of `_relay_prompt_text` applied, so the editor
+    shows the artist that image was drawn with instead of the tag."""
     if _detail_prefill_is_raw(full_params):
+        artists = full_params.random_artists
         return {
-            "positive": full_params.raw_positive_prompt,
-            "negative": full_params.raw_negative_prompt,
+            "positive": _relay_prompt_text(
+                full_params.raw_positive_prompt, full_params.positive_prompt, artists
+            ),
+            "negative": _relay_prompt_text(
+                full_params.raw_negative_prompt, full_params.negative_prompt, artists
+            ),
         }
     return {"positive": full_params.positive_prompt, "negative": full_params.negative_prompt}
 
@@ -3943,7 +3990,13 @@ def _apply_artist_tags(
         artist_tags.negative,
         tags_db,
         sources,
-        exclude_names=prompt_artist_names(negative) | set(positive_names),
+        # The positive side's artists, rolled *or* hand-named: pushing against
+        # an artist the positive prompt already draws like is a contradiction
+        # either way, and a shared name also makes "which token did `<ra>`
+        # add?" ambiguous later (`bake_artist_tags`, `reroll_artist_tags`).
+        exclude_names=(
+            prompt_artist_names(negative) | prompt_artist_names(positive) | set(positive_names)
+        ),
     )
     return (
         join_nonempty([positive, positive_fragment]),

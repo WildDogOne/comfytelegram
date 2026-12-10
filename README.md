@@ -251,8 +251,13 @@ like `/stream` does. A region line can carry its own `<ra>`, so each of two
 characters gets a different style (a region's own `<ra>` is picked with the
 region run, so **🎨 New Artist** leaves it alone — a run that only used region
 `<ra>` tags gets no such button at all). The artist(s) are named in the "Done"
-reply, in **🐛 Show Prompt**, and in the downloaded PNG's metadata. An upscale
-and "✏️ Detail Prompt" ignore it — those work on the image you already have.
+reply, in **🐛 Show Prompt**, and in the downloaded PNG's metadata. Where a
+later pass works on the image you already have, the tag is never drawn again:
+an upscale just says it ignored it, and the mask editors ("✏️ Detail Prompt",
+"🎨 Paint Regions") open with the artist written in where the tag was — at the
+weight it was drawn with, and each region's own artist back in its own box —
+rather than a bare `<ra>` you can't do anything with. An `<ar:…>` tag isn't
+sent up to those editors at all: they keep the image's own size.
 
 ### Regional prompts
 

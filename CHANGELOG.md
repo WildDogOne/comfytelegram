@@ -352,6 +352,18 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The mask editors opened a `<ra>` image with the bare tag in the prompt
+  box**: "✏️ Detail Prompt" and "🎨 Paint Regions" pre-fill from the prompt *as
+  typed* (so the profile prefixes don't come back twice on the way in), which
+  meant the editor showed a literal `<ra>` — no hint of whose style the image
+  actually has, and nothing to edit — and the tag was then dropped on the way
+  back, so a painted re-run lost the artist entirely. The pre-fill writes the
+  artist in where the tag was, at the weight it was drawn with, each `/rp`
+  region's own artist back in its own box; an image generated before the tag
+  existed simply loses the tag there. `<ar:…>` isn't uploaded to those editors
+  at all either: they keep the source image's size, so it was only ever
+  dropped again on the way back.
+
 - **A `/rp` region's `<ra>` could draw an artist the global line already
   names**: the region roll excluded that region's own tags and the artists
   earlier regions had got, but not the global prompt's — so

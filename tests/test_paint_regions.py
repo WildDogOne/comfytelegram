@@ -34,7 +34,7 @@ from comfytelegram.png_metadata import build_metadata, embed_metadata
 from comfytelegram.profiles import LoraDefault, ModelProfile
 from comfytelegram.regional import painted_regions
 from comfytelegram.storage import Storage
-from comfytelegram.workflows import GenerationParams
+from comfytelegram.workflows import GenerationParams, RegionSpec
 
 _PROFILE = ModelProfile(
     match=["*"],
@@ -104,6 +104,30 @@ def test_meta_splits_a_regional_prompt_back_into_its_parts(storage):
 
     assert meta["positive"] == "2boys, park"
     assert meta["regions"] == ["red hair", "black hair"]
+
+
+def test_meta_bakes_each_region_s_artist_in_and_drops_the_aspect_tag(storage):
+    """The editor is where the user edits the prompt, so it gets the artist the
+    image was actually drawn with — each region's own, back in its own box —
+    and no `<ar:…>`, which this flow ignores anyway (the size is the source
+    image's, as the editor's readonly note says). The stored region prompts
+    carry the global prompt in front of them, as `resolve_generation_params`
+    stores them, which is why the region boxes must not pair against the
+    global pick."""
+    params = _params(
+        raw_positive_prompt="2boys, <ra>, <ar:2:3>\n[left] red hair, <ra>\n[right] black hair",
+        positive_prompt="masterpiece, 2boys, wlop",
+        regions=[
+            RegionSpec("left", "masterpiece, 2boys, wlop, red hair, fuf", 0.0, 0.0, 0.5, 1.0),
+            RegionSpec("right", "masterpiece, 2boys, wlop, black hair", 0.5, 0.0, 0.5, 1.0),
+        ],
+        random_artists=["wlop", "fuf"],
+    )
+
+    meta = _paint_regions_meta(params, storage, 1, None, [_PROFILE])
+
+    assert meta["positive"] == "2boys, wlop"
+    assert meta["regions"] == ["red hair, fuf", "black hair"]
 
 
 def test_initial_mask_is_the_left_half_or_the_first_region():

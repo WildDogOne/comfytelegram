@@ -322,6 +322,26 @@ def test_detail_prompt_editor_prefills_the_built_prompt_without_a_typed_one():
         assert _detail_prompt_prefill(params)["positive"] == params.positive_prompt
 
 
+def test_detail_prompt_editor_shows_the_artist_that_image_used():
+    """A `<ra>` has been drawn by the time this editor opens, so the prefill
+    names who it drew — in the tag's place, at its weight — and `<ar:…>` isn't
+    sent up at all: this pass keeps the image's own size."""
+    from comfytelegram.handlers import _detail_prompt_prefill
+
+    params = _typed_params(
+        positive_prompt="masterpiece, a fox, (wlop:0.8)",
+        negative_prompt="worst quality, fuf",
+        raw_positive_prompt="$alice, <ra>, <ar:2:3>, a fox",
+        raw_negative_prompt="tail, <ra>",
+        random_artists=["wlop", "fuf"],
+    )
+
+    prefill = _detail_prompt_prefill(params)
+
+    assert prefill["positive"] == "$alice, (wlop:0.8), a fox"
+    assert prefill["negative"] == "tail, fuf"
+
+
 @pytest.mark.asyncio
 async def test_typed_detail_prompt_gets_prefixes_and_inherited_trigger_words_back(storage):
     kwargs, _ = await _run_detail_job(
