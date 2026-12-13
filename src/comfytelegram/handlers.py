@@ -2609,6 +2609,13 @@ async def _process_one_inpaint_job(
     detail_denoise = result.get("denoise")
     tile_controlnet_choice = result.get("tile_controlnet")
     detailer_disable_lora_choice = result.get("detailer_disable_lora")
+    # The "+"-weight shorthand, whether or not the raw-prefill rebuild below
+    # runs — a regional image has no raw copy, but a "+" typed into the editor
+    # still has to mean something.
+    detail_prompt = expand_plus_weights(detail_prompt) if detail_prompt is not None else None
+    detail_negative_prompt = (
+        expand_plus_weights(detail_negative_prompt) if detail_negative_prompt is not None else None
+    )
     if job["kind"] == "detail" and _detail_prefill_is_raw(full_params):
         detail_prompt, detail_negative_prompt = _build_typed_detail_prompt(
             storage,
@@ -3807,6 +3814,65 @@ async def _resolve_checkpoint_or_default(
 #: space-separated ("a cat -blurry -watermark") prompts work the same way.
 _NEGATIVE_TOKEN_RE = re.compile(r"(?<![^\s,])-([^\s,]+)")
 
+#: A "+-weight" prefix — one or more "+" at the very start of a token (after
+#: start/whitespace/comma, the same delimiter rule as `_NEGATIVE_TOKEN_RE`, so
+#: a mid-token plus like "c++" or a spaced "1 + 2" is left alone) plus the
+#: words it weights. A word ends the phrase at a comma, colon or closing
+#: bracket, at a `$name`/`<…>` directive, at another token-start "+", or as soon
+#: as the token continues past a word boundary — so `+brown hair` weights the
+#: whole phrase while `+a +b` weights two tags, and `+a+b` / `+a] b` are left
+#: alone entirely. A parenthesised part of the tag is kept inside it, since
+#: booru names carry them (`+hammer_(sunset_beach)`). At most nine "+": beyond
+#: 1.9 the shorthand stops making sense and the text is left untouched for the
+#: user's own ComfyUI `(tag:2.5)` syntax.
+_PLUS_WORD_BODY = r"[^\s,:+\])(<$]+"
+_PLUS_WORD = rf"{_PLUS_WORD_BODY}(?:\([^()]*\)(?:{_PLUS_WORD_BODY})?)?(?![^\s,])"
+_PLUS_WEIGHT_RE = re.compile(rf"(?<![^\s,])(\+{{1,9}})({_PLUS_WORD}(?:[ \t]+{_PLUS_WORD})*)")
+
+#: A "+" run on a tag that already carries its own explicit weight —
+#: `+smile:1.5`, or the phrase form `+brown hair:1.5`. Wrapping that again
+#: would give the invalid `(smile:1.5:1.1)` (ComfyUI reads a third segment as a
+#: token index), so the pluses are dropped and the user's own weight is wrapped
+#: on its own. Parentheses are excluded from the tag: an unclosed one
+#: (`+a(b:1.5`) would otherwise be wrapped into a group that can't balance.
+_PLUS_EXPLICIT_RE = re.compile(
+    r"(?<![^\s,])(\+{1,9})"
+    r"([^\s,+<()$](?:[^\s,+()<$]|[ \t](?![<$]))*?:[0-9]*\.?[0-9])(?![^\s,])"
+)
+
+#: A "+" run sitting directly in front of a `<lora:…>`/`<ra>`/`<ar:…>`
+#: directive or a `$name`, with nothing weightable behind it — the leftover of
+#: `+<ra>`. Extracting the directive would otherwise leave a bare "+"
+#: conditioning the run on nothing. (A `$name` is normally inserted before this
+#: runs, so the `$` case only covers a reference that was deleted outright.)
+_PLUS_BEFORE_REF_RE = re.compile(r"(?<![^\s,])\+{1,9}(?=[<$])")
+
+#: A "+" run with nothing at all behind it — the leftover of a directive that
+#: was stripped before this ran (the "✏️ Detail Prompt" path strips `<ra>` up
+#: front). A lone "+" is never a tag, so it's dropped rather than sent to CLIP.
+_BARE_PLUS_RE = re.compile(r"(?<![^\s,])\+{1,9}(?=[\s,]|$)")
+
+
+def expand_plus_weights(text: str) -> str:
+    """Rewrite `+`-prefixed weighting into ComfyUI's `(tag:weight)` syntax —
+    each "+" adds 0.1 on top of 1.0, so `+smile` becomes `(smile:1.1)` and
+    `++smile` becomes `(smile:1.2)`. Brackets and colons are a hunt on a
+    mobile keyboard; "+" is one key.
+
+    Runs on the text that will actually condition the run — after `$name`
+    expansion, so a "+" in front of a reference weights the tag it inserts
+    rather than the whole reference, and so a "+" saved inside a character or
+    favorite behaves the same everywhere. Only the "as typed" raw copy is left
+    alone, so "✏️ Prompt" round-trips and re-expands identically (same
+    contract as `$name`). Already-weighted text passes through untouched: the
+    "+" must sit at a token start, and `(smile:1.2)` carries no bare run of
+    "+". A "+" left with nothing behind it (in front of a directive, or after
+    one was stripped) is dropped instead of wrapping the directive."""
+    text = _PLUS_EXPLICIT_RE.sub(lambda m: f"({m.group(2)})", text)
+    text = _PLUS_BEFORE_REF_RE.sub("", text)
+    text = _PLUS_WEIGHT_RE.sub(lambda m: f"({m.group(2)}:{1 + 0.1 * len(m.group(1)):.1f})", text)
+    return _BARE_PLUS_RE.sub("", text)
+
 
 def _normalize_prompt_block(text: str) -> str:
     """Turn one side of a `NEGATIVE_BLOCK_SEP_RE`-split prompt — tags spread
@@ -3827,7 +3893,9 @@ def _split_negative_prompt(text: str) -> tuple[str, str]:
     a bare newline between tags is treated the same as a comma (see
     `_normalize_prompt_block`) — for someone who prefers writing one tag
     per line (CRLF included; `message_text` already normalizes it to
-    "\\n") over comma-separating them."""
+    "\\n") over comma-separating them. The "+"-weight shorthand (see
+    `expand_plus_weights`) is *not* applied here — callers expand the side
+    that conditions the run, so the "as typed" copy can stay literal."""
     block_match = NEGATIVE_BLOCK_SEP_RE.search(text)
     if block_match:
         positive = _normalize_prompt_block(text[: block_match.start()])
@@ -3859,18 +3927,27 @@ def _resolve_effective_prompt(
     `references` expands `$name`s (see `prompt_refs`) on both sides — still
     unexpanded in `raw_*`, so Show Prompt's copy re-expands against the
     current definitions — and adds the referenced characters' negatives;
-    raises `UnknownReferenceError` for a name that isn't saved."""
+    raises `UnknownReferenceError` for a name that isn't saved. The "+"-weight
+    shorthand (see `expand_plus_weights`) is expanded last of all — after the
+    `$name` expansion and after the active character is folded in, so a "+"
+    reads the same wherever it was saved (`+$alice` weights the tag the
+    reference inserts, not the whole reference) — and only on the effective
+    side, leaving "+" in the raw copy exactly as typed."""
     raw_positive, raw_negative = _split_negative_prompt(prompt_text)
     positive, negative = raw_positive, raw_negative
     if references is not None:
         positive = references.expand(positive)
         negative = join_nonempty([references.expand(negative), references.negatives])
-    effective_prompt = (
-        join_nonempty([character["positive_prompt"], positive]) if character else positive
+    effective_prompt, extra_negative = (
+        (
+            join_nonempty([character["positive_prompt"], positive]),
+            join_nonempty([character["negative_prompt"], negative]),
+        )
+        if character
+        else (positive, negative)
     )
-    extra_negative = (
-        join_nonempty([character["negative_prompt"], negative]) if character else negative
-    )
+    effective_prompt = expand_plus_weights(effective_prompt)
+    extra_negative = expand_plus_weights(extra_negative)
     return effective_prompt, extra_negative, raw_positive, raw_negative
 
 
@@ -6946,9 +7023,14 @@ async def _generate_regional(
         # detailer pass over that region (see `generation.apply_region_lora`).
         regions = []
         for region in expanded.regions:
+            # The "+"-weight shorthand works inside a region box too; the
+            # stored "as typed" layout keeps the pluses (raw formatting
+            # works off `parsed`, not these prompts), so a round-trip
+            # re-expands identically.
+            region_text = expand_plus_weights(region.prompt)
             # The size is the whole image's, so an `<ar:…>` written on a
             # region line counts like one in the global part.
-            region_prompt, region_aspect = extract_aspect_tag(region.prompt)
+            region_prompt, region_aspect = extract_aspect_tag(region_text)
             if region_aspect is not None and not size:
                 size = _aspect_size_overrides(checkpoint, profile, region_aspect)
             # `<ra>` on a region line picks that region's artist — which is
@@ -7193,18 +7275,24 @@ def _build_upscale_prompt(
                 and by_name[spec.name].trigger_words.casefold() not in folded
             ]
         )
-        character_positive = character["positive_prompt"] if character else ""
+        character_positive = expand_plus_weights(character["positive_prompt"]) if character else ""
         if character_positive and character_positive.casefold() in folded:
             character_positive = ""
         positive = join_nonempty(
             [profile.positive_prompt_prefix, trigger_words, character_positive, positive]
         )
+        # Expanded after the join, so a "+" saved in the active character's own
+        # prompt reads the same here as one typed by hand. (The character's own
+        # text was expanded before the guard above, so both sides of that
+        # "already in it" comparison are in the same form.)
+        positive = expand_plus_weights(positive)
     if negative is not None:
         folded = negative.casefold()
-        character_negative = character["negative_prompt"] if character else ""
+        character_negative = expand_plus_weights(character["negative_prompt"]) if character else ""
         if character_negative and character_negative.casefold() in folded:
             character_negative = ""
         negative = join_nonempty([profile.negative_prompt_prefix, character_negative, negative])
+        negative = expand_plus_weights(negative)
     return positive, negative
 
 
@@ -7449,6 +7537,10 @@ async def _consume_awaiting_upscale_prompt(
         set_pending(context.chat_data, "awaiting_upscale_prompt", message, (result_id, armed_at))
         await message.reply_text(str(exc))
         return True
+    # The "+"-weight shorthand, after the `$name` expansion like every other
+    # path; `-+blurry` only reads as a weighted negative because the split has
+    # already taken the "-" off it.
+    positive, negative = expand_plus_weights(positive), expand_plus_weights(negative)
     # A `---` block is a whole negative written out on purpose, so it replaces
     # the image's own; bare "-tag" tokens are shorthand and are appended to it
     # instead, exactly as they are when generating.
@@ -7467,6 +7559,9 @@ async def _consume_awaiting_upscale_prompt(
         else:
             # "-blurry" alone reads as a token-negative with nothing left
             # over — taken literally instead of blanking the positive prompt.
+            # (The "+"-weight expansion above can't reach it: a "+" right after
+            # the "-" isn't at a token start, so this one case keeps the raw
+            # text, exactly as it did before the shorthand existed.)
             prompt_override, negative_override = raw, None
     else:
         prompt_override = positive
@@ -9560,11 +9655,15 @@ _TAG_SPLIT_RE = re.compile(r",|(?<!\.)\.(?!\.)(?=\s|$)")
 def _strip_prompt_weight(token: str) -> str:
     """Unwrap a comma-split prompt token's emphasis syntax, if any, down to
     the bare tag name — e.g. `"(yellow markings:1.2)"` -> `"yellow
-    markings"`. Without this, `_tagcheck_lines` looks up the wrapper
-    itself, which is never a real tag, and always reports it as unknown
-    regardless of whether the tag inside it is valid."""
+    markings"`, `"+yellow markings"` -> `"yellow markings"` (the "+"-weight
+    shorthand, so `/tagcheck +smile` looks up `smile` rather than reporting
+    the whole token unknown). Without this, `_tagcheck_lines` looks up the
+    wrapper itself, which is never a real tag, and always reports it as
+    unknown regardless of whether the tag inside it is valid."""
     match = _PAREN_WEIGHT_RE.match(token) or _BRACKET_WEIGHT_RE.match(token)
-    return match.group("name").strip() if match else token
+    if match:
+        return match.group("name").strip()
+    return token.lstrip("+") if token.startswith("+") else token
 
 
 def _tagcheck_lines(

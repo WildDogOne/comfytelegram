@@ -58,6 +58,7 @@ from comfytelegram.handlers import (
     UPSCALE_PROMPT_ENTRY_TTL_SECONDS,
     _again_keyboard,
     _ask_kontext_painted_instruction,
+    _build_upscale_prompt,
     _characters_keyboard,
     _checkpoint_labels,
     _consume_awaiting_character_edit,
@@ -89,6 +90,7 @@ from comfytelegram.handlers import (
     _upscale_confirm_keyboard,
     _upscale_mode_keyboard,
     character_command,
+    expand_plus_weights,
     hand_point_callback,
     hand_point_density_callback,
     model_callback,
@@ -99,6 +101,7 @@ from comfytelegram.handlers import (
     switch_model_pick_callback,
 )
 from comfytelegram.profiles import LoraDefault, ModelProfile, ProfileDefaults
+from comfytelegram.prompt_refs import ReferenceExpander
 from comfytelegram.settings import Settings
 from comfytelegram.storage import IMAGE_FORMAT_PNG
 from comfytelegram.tags import TagResult, TagSource
@@ -166,6 +169,160 @@ def test_split_negative_prompt_treats_newlines_like_commas_without_a_block_separ
     positive, negative = _split_negative_prompt("1girl\noutdoors\n-blurry\n-watermark")
     assert positive == "1girl, outdoors"
     assert negative == "blurry, watermark"
+
+
+def test_build_upscale_prompt_does_not_duplicate_a_plus_prefixed_character():
+    # the round-tripped copy arrives already expanded, so the "character prompt
+    # is already in it" guard has to compare like with like
+    storage = MagicMock()
+    storage.get_override.return_value = None
+    storage.get_active_character_name.return_value = "aria"
+    storage.get_character.return_value = {
+        "positive_prompt": "+red hair",
+        "negative_prompt": "+bad anatomy",
+    }
+    profile = ModelProfile(match=["*"], display_name="p")
+    params = GenerationParams(checkpoint="p", positive_prompt="", negative_prompt="")
+    positive, negative = _build_upscale_prompt(
+        storage,
+        1,
+        params,
+        [profile],
+        "(red hair:1.1), smile",
+        "(bad anatomy:1.1)",
+    )
+    assert positive == "(red hair:1.1), smile"
+    assert negative == "(bad anatomy:1.1)"
+
+
+def test_build_upscale_prompt_expands_a_plus_in_the_active_character():
+    storage = MagicMock()
+    storage.get_override.return_value = None
+    storage.get_active_character_name.return_value = "aria"
+    storage.get_character.return_value = {
+        "positive_prompt": "+red hair",
+        "negative_prompt": "+bad anatomy",
+    }
+    profile = ModelProfile(match=["*"], display_name="p")
+    params = GenerationParams(checkpoint="p", positive_prompt="", negative_prompt="")
+    positive, negative = _build_upscale_prompt(storage, 1, params, [profile], "smile", "blurry")
+    assert positive == "(red hair:1.1), smile"
+    assert negative == "(bad anatomy:1.1), blurry"
+
+
+def test_expand_plus_weights_maps_pluses_to_comfy_weights():
+    assert expand_plus_weights("+smile") == "(smile:1.1)"
+    assert expand_plus_weights("1girl, ++smile, outdoors") == "1girl, (smile:1.2), outdoors"
+    assert expand_plus_weights("+" * 9 + "smile") == "(smile:1.9)"
+
+
+def test_expand_plus_weights_weights_to_the_next_comma():
+    # `+` weights everything up to the next comma, so a multi-word tag works
+    # without brackets, but a comma-separated tag list doesn't get swallowed.
+    assert expand_plus_weights("+brown hair, blue eyes") == "(brown hair:1.1), blue eyes"
+    # a following "+token" always ends the weight, never gets swallowed by it
+    assert expand_plus_weights("+a +b") == "(a:1.1) (b:1.1)"
+
+
+def test_expand_plus_weights_leaves_other_text_alone():
+    # mid-word pluses, a "+" glued to another token, more than nine pluses
+    # (past 1.9 the shorthand stops making sense), and ComfyUI's own syntax.
+    assert expand_plus_weights("c++") == "c++"
+    assert expand_plus_weights("+" * 10 + "smile") == "+" * 10 + "smile"
+    assert expand_plus_weights("(smile:1.5), [dog]") == "(smile:1.5), [dog]"
+    # a "+" glued to something else, or to a bracket/colon, isn't a weight
+    assert expand_plus_weights("+a+b") == "+a+b"
+    assert expand_plus_weights("+a] b") == "+a] b"
+
+
+def test_expand_plus_weights_keeps_a_parenthesised_tag_whole():
+    # booru names carry parentheses, and ComfyUI's weight parser counts nesting,
+    # so the group stays balanced.
+    assert expand_plus_weights("+hammer_(sunset_beach)") == "(hammer_(sunset_beach):1.1)"
+
+
+def test_expand_plus_weights_keeps_an_existing_explicit_weight():
+    # `+smile:1.5` must not become the invalid `(smile:1.5:1.1)` — the pluses
+    # are dropped and the user's own weight is wrapped. The phrase form works
+    # too.
+    assert expand_plus_weights("+smile:1.5") == "(smile:1.5)"
+    assert expand_plus_weights("+brown hair:1.5") == "(brown hair:1.5)"
+
+
+def test_expand_plus_weights_never_wraps_an_unbalanced_paren():
+    # a typo'd tag with an unclosed parenthesis is left literal rather than
+    # wrapped into a group ComfyUI's nesting count can't balance
+    assert expand_plus_weights("+a(b:1.5") == "+a(b:1.5"
+    assert expand_plus_weights("+a)b:1.5") == "+a)b:1.5"
+    assert expand_plus_weights("+a(b") == "+a(b"
+    assert expand_plus_weights("+a(") == "+a("
+
+
+def test_expand_plus_weights_drops_a_plus_with_nothing_behind_it():
+    # a lone "+" is never a tag; it would only reach CLIP as noise
+    assert expand_plus_weights("1 + 2") == "1  2"
+    assert expand_plus_weights("+") == ""
+
+
+def test_expand_plus_weights_does_not_wrap_a_directive_tag():
+    # `+<ra>` would become `(<ra>:1.1)`, and extracting the artist would leave a
+    # junk `(…:1.1)` conditioning the run — the "+" is dropped instead.
+    assert expand_plus_weights("1girl, +<ra>, forest") == "1girl, <ra>, forest"
+    assert expand_plus_weights("+<lora:foo>") == "<lora:foo>"
+    assert expand_plus_weights("+<ar:2:3>") == "<ar:2:3>"
+    assert expand_plus_weights("+$alice") == "$alice"
+
+
+def test_resolve_effective_prompt_expands_a_plus_inside_a_reference():
+    # `$name` is expanded first, so a "+" saved in a character prompt behaves
+    # like one typed at the start of a tag — and `+$name` weights the tag the
+    # reference inserts rather than the whole reference.
+    references = ReferenceExpander(
+        [{"name": "aria", "positive_prompt": "+red hair", "negative_prompt": ""}], []
+    )
+    effective_prompt, _extra_negative, _raw_positive, _raw_negative = _resolve_effective_prompt(
+        "$aria, outdoors", None, references
+    )
+    assert effective_prompt == "(red hair:1.1), outdoors"
+
+
+def test_resolve_effective_prompt_expands_a_plus_in_the_active_character():
+    # the active character is folded in before the weights are read, so a "+"
+    # saved in its prompt means the same as one typed by hand
+    character = {"positive_prompt": "+red hair", "negative_prompt": "+bad anatomy"}
+    effective_prompt, extra_negative, _raw_positive, _raw_negative = _resolve_effective_prompt(
+        "outdoors", character
+    )
+    assert effective_prompt == "(red hair:1.1), outdoors"
+    assert extra_negative == "(bad anatomy:1.1)"
+
+
+def test_tagcheck_strips_a_plus_prefix_before_lookup():
+    assert _strip_prompt_weight("+smile") == "smile"
+    assert _strip_prompt_weight("++smile") == "smile"
+    assert _strip_prompt_weight("(smile:1.2)") == "smile"
+    assert _strip_prompt_weight("c++") == "c++"
+
+
+def test_resolve_effective_prompt_expands_plus_weights_on_both_sides():
+    effective_prompt, extra_negative, raw_positive, raw_negative = _resolve_effective_prompt(
+        "1girl, +smile, -+blurry", None
+    )
+    assert effective_prompt == "1girl, (smile:1.1)"
+    assert extra_negative == "(blurry:1.1)"
+    # "as typed" keeps the pluses, so "✏️ Prompt" round-trips and re-expands
+    assert raw_positive == "1girl, +smile"
+    assert raw_negative == "+blurry"
+
+
+def test_resolve_effective_prompt_expands_plus_weights_across_a_block_separator():
+    effective_prompt, extra_negative, raw_positive, raw_negative = _resolve_effective_prompt(
+        "+1girl\n---\n++blurry", None
+    )
+    assert effective_prompt == "(1girl:1.1)"
+    assert extra_negative == "(blurry:1.2)"
+    assert raw_positive == "+1girl"
+    assert raw_negative == "++blurry"
 
 
 def test_resolve_effective_prompt_without_a_character():

@@ -207,6 +207,20 @@ whole message into a positive block above and a negative block below. Both
 are added on top of the profile's default negative and any active
 character's prompt.
 
+`+tag` weights a tag without brackets: each `+` adds 0.1, so `+smile` runs
+as `(smile:1.1)` and `++smile` as `(smile:1.2)` — up to nine pluses; past
+1.9 write ComfyUI's own `(tag:2.5)` syntax. The weight runs to the next
+comma, so `+brown hair` weights the whole phrase, and a booru name with
+parentheses stays whole (`+hammer_(sunset_beach)`). It works in the
+positive and the negative side, in `/rp` region lines, in the "✏️ Prompt"
+and "✏️ Detail Prompt" editors, and inside a saved character or favorite —
+weights are read after `$name`s are inserted, so `$alice` with alice
+=`+red hair` still weights it. A plus inside a word (`c++`) is left alone,
+one in front of `<ra>` or `<lora:…>` is dropped (there's nothing to weight
+there), a `+` standing on its own between tags is dropped too, and
+`+smile:1.5` keeps your own weight instead of doubling up.
+"🐛 Show Prompt" shows the pluses as you typed them.
+
 `$name` inserts a saved character (`/characters`) or one of your favorites
 (`/favs`): `1girl, $alice, $wlop, forest`. A character's negative prompt is
 added to the negatives. If a character and a favorite share a name, the

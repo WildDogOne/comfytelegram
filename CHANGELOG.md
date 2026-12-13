@@ -8,6 +8,18 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`+`-weight shorthand**: `+tag` becomes `(tag:1.1)`, `++tag` becomes
+  `(tag:1.2)` — each plus adds 0.1, no brackets or colons needed on a
+  mobile keyboard. The weight runs to the next comma (`+brown hair`
+  weights the phrase) and keeps a parenthesised booru name whole
+  (`+hammer_(sunset_beach)`), stops at nine pluses (past 1.9 use
+  `(tag:2.5)`), and ignores mid-word pluses (`c++`). It works on both
+  prompt sides, in `/rp` regions, in the prompt editors and inside a saved
+  character or favorite — weights are read after `$name`s and the active
+  character are folded in. A plus in front of a `<ra>`/`<lora:…>`/`<ar:…>`
+  is dropped rather than wrapping the directive in an empty weight group,
+  `+smile:1.5` keeps the explicit weight, and `/tagcheck` reads through the
+  prefix; "Show Prompt" keeps the pluses as typed.
 - **Random artist tag `<ra>`**: a prompt can ask for a style without naming
   one — `1girl, <ra>, forest` draws an artist from the danbooru/e621 tag
   database `/tags` already reads (category "artist"). Everything after the
