@@ -1091,10 +1091,13 @@ async def generate(
     defaults (see `resolve_generation_params`) — used by "/stream" to force
     `batch_size=1` per request without touching the chat's persisted
     `/settings` override. `random_artists` is what this call's `<ra>` tags
-    resolved to (see `artist_refs`): the names are already in `user_prompt`/
-    `extra_negative_prompt` — or in a region's prompt, for a `/rp` run — and it
-    only records them on the returned images' `full_params`, so a `/stream`,
-    which re-rolls per image, reports a different artist for each one.
+    resolved to (see `artist_refs`): those artists are already named in
+    `user_prompt`/`extra_negative_prompt` — or in a region's prompt, for a `/rp`
+    run — spelled as `artist_refs.artist_prompt_name` writes them for this
+    checkpoint, which is the stored name without its underscores unless the
+    profile opts back into them. What gets recorded on the returned images'
+    `full_params` is always the stored name, so a `/stream`, which re-rolls per
+    image, reports a different artist for each one.
     `regions` turns this into an `/rp` regional
     generation, with `user_prompt` as the global prompt (see
     `GenerationParams.regions`). `auto_region_loras` then runs every

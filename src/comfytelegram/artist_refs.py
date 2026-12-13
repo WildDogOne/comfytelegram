@@ -20,10 +20,18 @@ negative side pushes against an artist instead, deliberately not the one the
 positive side got.
 
 Strength is a *prompt weight*, not a LoRA strength: an artist tag is an
-ordinary tag, so `0.8` renders as `(kurose_makoto:0.8)`, ComfyUI's own weight
-syntax. A name carrying parentheses of its own (`tsukudani_(coke-buta)`) uses
+ordinary tag, so `0.8` renders as `(kurose makoto:0.8)`, ComfyUI's own weight
+syntax. A name carrying parentheses of its own (`tsukudani (coke-buta)`) uses
 the `[name:0.8]` spelling instead — parsed the same, and its brackets can't be
 confused with the name's. `1.0` (the default) leaves the tag bare.
+
+The tag database stores booru names with underscores, and the prompt gets them
+with spaces (`haruyama_kazunari` -> `haruyama kazunari`), because that is the
+text a checkpoint was trained on — the same rule a `/tags` copy follows. A
+model profile's `artist_tag_underscores` opts a checkpoint out of that and keeps
+the booru spelling. Either way `GenerationParams.random_artists` records the
+stored name, so "🎨 New Artist" and the exclusion logic are unaffected by the
+spelling that went into the prompt.
 
 The default post-count floor is `DEFAULT_MIN_POSTS`. Below a few hundred posts
 a booru artist tag is an account the checkpoint has barely seen, so the weight
@@ -221,14 +229,35 @@ def _format_strength(value: float) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".") or "0"
 
 
-def artist_tag_text(name: str, strength: float | None) -> str:
-    """The artist as a prompt tag: `wlop`, or `(wlop:0.8)` at a weight. The
-    bracket spelling is used for a name that carries parentheses itself, which
-    the parenthesis spelling would nest and misread."""
+def artist_prompt_name(name: str, underscores: bool = False) -> str:
+    """An artist's tag-database name as prompt text. The database stores booru
+    names with underscores (`haruyama_kazunari`), but a checkpoint is trained on
+    space-separated text — the same reason `_tag_prompt_text` gives for a `/tags`
+    copy and `analysis._format_tag` for WD14 output — so the underscores come
+    out. `underscores=True` keeps them, for a checkpoint trained straight off tag
+    strings that saw the name spelled that way (a model profile's
+    `artist_tag_underscores`). It changes the spelling of about a third of the
+    artists a bare `<ra>` can draw — the count moves with the tag database, so
+    it's a real knob rather than a detail. Underscores inside a disambiguating
+    parenthesis, `hammer_(sunset_beach)`, go the same way as the ones outside it
+    — one rule, no special case. A hyphen, `tsukudani_(coke-buta)`, is not an
+    underscore and stays put."""
+    return name if underscores else name.replace("_", " ")
+
+
+def artist_tag_text(name: str, strength: float | None, underscores: bool = False) -> str:
+    """The artist as a prompt tag: `haruyama kazunari`, or
+    `(haruyama kazunari:0.8)` at a weight. The bracket spelling is used for a
+    name that carries parentheses itself, which the parenthesis spelling would
+    nest and misread. `underscores` keeps the stored booru spelling (see
+    `artist_prompt_name`)."""
+    prompt_name = artist_prompt_name(name, underscores)
     if strength is None or strength == 1.0:
-        return name
+        return prompt_name
     weight = _format_strength(strength)
-    return f"[{name}:{weight}]" if "(" in name or ")" in name else f"({name}:{weight})"
+    if "(" in prompt_name or ")" in prompt_name:
+        return f"[{prompt_name}:{weight}]"
+    return f"({prompt_name}:{weight})"
 
 
 #: The two emphasis spellings, matched only when one wraps the *whole* token —
@@ -296,7 +325,9 @@ def drop_artist_names(
     return ", ".join(kept), dropped
 
 
-def bake_artist_tags(raw: str, sampled: str, artists: Sequence[str]) -> str:
+def bake_artist_tags(
+    raw: str, sampled: str, artists: Sequence[str], underscores: bool = False
+) -> str:
     """`raw` — a prompt as the user typed it, `<ra>` still in it — with each tag
     replaced by the artist that run actually drew *in that tag's place*, at the
     weight it was drawn with. `sampled` is the prompt that went to CLIP for this
@@ -322,7 +353,7 @@ def bake_artist_tags(raw: str, sampled: str, artists: Sequence[str]) -> str:
     # "no artist behind it" way out.
     if len(dropped) != len(list(ARTIST_TAG_RE.finditer(raw))):
         dropped = []
-    picks = iter(artist_tag_text(name, strength) for name, strength in dropped)
+    picks = iter(artist_tag_text(name, strength, underscores) for name, strength in dropped)
     fragments: list[str] = []
 
     def _substitute(_match: re.Match[str]) -> str:
@@ -362,6 +393,7 @@ def reroll_artist_tags(
     *,
     raw_positive: str = "",
     raw_negative: str = "",
+    underscores: bool = False,
 ) -> tuple[str, str, list[str]]:
     """The same prompts with every `<ra>` artist swapped for a fresh draw —
     "🎨 New Artist" on a finished generation, where the prompt text is already
@@ -392,12 +424,14 @@ def reroll_artist_tags(
         tags_db,
         default_sources,
         exclude_names=prompt_artist_names(clean_positive) | stale,
+        underscores=underscores,
     )
     negative_fragment, negative_names = roll_artist_tags(
         negative_specs,
         tags_db,
         default_sources,
         exclude_names=prompt_artist_names(clean_negative) | stale | set(positive_names),
+        underscores=underscores,
     )
     return (
         ", ".join(part for part in (clean_positive, positive_fragment) if part),
@@ -412,10 +446,14 @@ def roll_artist_tags(
     default_sources: Sequence[TagSource],
     *,
     exclude_names: Iterable[str] = (),
+    underscores: bool = False,
 ) -> tuple[str, list[str]]:
     """A fresh pick for each tag: the prompt fragment to append, and the
     artists it names in pick order (what `GenerationParams.random_artists`
-    records, so "which artist was that?" survives into the PNG metadata).
+    records, so "which artist was that?" survives into the PNG metadata — the
+    stored booru spelling, however the fragment renders it). `underscores`
+    renders the fragment with the stored spelling instead of the spaced one
+    (see `artist_prompt_name`).
 
     One draw per tag, each artist excluded from the next tag's draw, on top of
     `exclude_names` (see `prompt_artist_names`) — so `<ra>, <ra>` never names
@@ -445,7 +483,7 @@ def roll_artist_tags(
         artist = candidates[0]
         picked.append(artist.name)
         excluded.append(artist.name)
-        fragment.append(artist_tag_text(artist.name, tag.strength))
+        fragment.append(artist_tag_text(artist.name, tag.strength, underscores))
     return ", ".join(fragment), picked
 
 

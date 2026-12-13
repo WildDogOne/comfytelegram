@@ -289,6 +289,49 @@ def test_detail_prompt_readonly_info_reflects_profile_detailer_cfg_and_steps():
     assert info["steps"] == 30
 
 
+@pytest.mark.asyncio
+async def test_detail_prompt_prefills_the_artist_in_the_profile_s_spelling():
+    """The editor's artist comes from the checkpoint's *current* profile — the
+    same one the submission re-resolves, so what the user sees and edits is the
+    spelling this checkpoint is prompted with. Without the profile's
+    `artist_tag_underscores` the same prefill reads `manmosu marimo`."""
+    from comfytelegram.profiles import ModelProfile
+
+    params = GenerationParams(
+        checkpoint="ckpt.safetensors",
+        positive_prompt="a fox, manmosu_marimo",
+        negative_prompt="worst quality",
+        raw_positive_prompt="a fox, <ra>",
+        raw_negative_prompt="worst quality",
+        random_artists=["manmosu_marimo"],
+    )
+    storage = MagicMock()
+    storage.get_pending_result.return_value = {
+        "base_params": _serialize_generation_params(params),
+        "chat_id": 1,
+        "file_id": "file123",
+        "filename": "source.png",
+    }
+    update, query = _callback_update(f"pp:{DETAIL_PROMPT_CALLBACK_KIND}:abc123")
+    context = _context(
+        storage,
+        profiles=[ModelProfile(match=["ckpt*"], display_name="p", artist_tag_underscores=True)],
+    )
+    context.bot_data["settings"] = MagicMock(
+        allowed_user_ids=None,
+        inpaint_relay_url="https://inpaint.example.com",
+        inpaint_relay_shared_secret="shh",
+    )
+    query.message.reply_text.return_value = AsyncMock()
+
+    with patch(
+        "comfytelegram.handlers._relay_create_job", new=AsyncMock(return_value="tok1")
+    ) as create_job:
+        await postprocess_callback(update, context)
+
+    assert create_job.await_args.kwargs["meta"]["positive"] == "a fox, manmosu_marimo"
+
+
 def test_detail_prompt_readonly_info_falls_back_without_profile_detailer_denoise():
     from comfytelegram.profiles import ModelProfile
     from comfytelegram.workflows import DrawnMaskHandDetailerParams

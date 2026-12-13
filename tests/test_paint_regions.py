@@ -130,6 +130,21 @@ def test_meta_bakes_each_region_s_artist_in_and_drops_the_aspect_tag(storage):
     assert meta["regions"] == ["red hair, fuf", "black hair"]
 
 
+def test_meta_bakes_the_artist_in_the_profile_s_spelling(storage):
+    """Same knob as everywhere else an `<ra>` artist is written: a profile
+    trained on raw tag strings gets the booru spelling back in its own editor."""
+    profile = ModelProfile(match=["*"], display_name="p", artist_tag_underscores=True)
+    params = _params(
+        raw_positive_prompt="2boys, <ra>",
+        positive_prompt="masterpiece, 2boys, kurose makoto",
+        random_artists=["kurose_makoto"],
+    )
+
+    meta = _paint_regions_meta(params, storage, 1, None, [profile])
+
+    assert meta["positive"] == "2boys, kurose_makoto"
+
+
 def test_initial_mask_is_the_left_half_or_the_first_region():
     source = _png(np.zeros((40, 100, 3), dtype=np.uint8))
 

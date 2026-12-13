@@ -47,6 +47,7 @@ from comfytelegram.analysis import (
 )
 from comfytelegram.artist_refs import (
     ArtistTags,
+    artist_prompt_name,
     bake_artist_tags,
     default_tag_sources,
     drop_artist_names,
@@ -2673,7 +2674,9 @@ async def _process_one_inpaint_job(
     )
 
 
-def _relay_prompt_text(raw: str | None, sampled: str, artists: list[str]) -> str:
+def _relay_prompt_text(
+    raw: str | None, sampled: str, artists: list[str], underscores: bool = False
+) -> str:
     """Prompt text to pre-fill an inpaint_relay editor field with. Still the
     prompt *as typed* — every relay flow re-resolves the profile on the way
     back, so a fully resolved one would come back with its prefixes twice — but
@@ -2682,10 +2685,12 @@ def _relay_prompt_text(raw: str | None, sampled: str, artists: list[str]) -> str
     editor is where the user edits the prompt, and a bare `<ra>` there shows
     them neither who was used nor anything they can change. And `<ar:…>` comes
     out — every relay flow keeps the image's own size, so the tag would only be
-    dropped again on the way back."""
+    dropped again on the way back. `underscores` is the checkpoint profile's
+    `artist_tag_underscores`, so the artist is spelled the way this checkpoint
+    is prompted with it — the submission re-resolves that same profile."""
     if not raw:
         return ""
-    return strip_aspect_tags(bake_artist_tags(raw, sampled, artists)) or ""
+    return strip_aspect_tags(bake_artist_tags(raw, sampled, artists, underscores)) or ""
 
 
 def _paint_regions_meta(
@@ -2726,11 +2731,17 @@ def _paint_regions_meta(
     # the list the regions pair against.
     _, global_found = drop_artist_names(full_params.positive_prompt, artists)
     region_artists = [name for name in artists if name not in {n for n, _ in global_found}]
+    underscores = _artist_underscores(live_profile)
     return {
         "mode": "regions",
-        "positive": _relay_prompt_text(global_prompt, full_params.positive_prompt, artists),
+        "positive": _relay_prompt_text(
+            global_prompt, full_params.positive_prompt, artists, underscores
+        ),
         "negative": _relay_prompt_text(
-            full_params.raw_negative_prompt, full_params.negative_prompt, artists
+            full_params.raw_negative_prompt,
+            full_params.negative_prompt,
+            artists,
+            underscores,
         ),
         # Each region's own artist comes out of that region's resolved prompt,
         # so a regional image puts every region's artist back in its own box.
@@ -2739,6 +2750,7 @@ def _paint_regions_meta(
                 region_text,
                 full_params.regions[index].prompt if index < len(full_params.regions) else "",
                 region_artists,
+                underscores,
             )
             for index, region_text in enumerate(region_prompts)
         ],
@@ -3058,22 +3070,28 @@ def _detail_prefill_is_raw(full_params: GenerationParams) -> bool:
     return not full_params.regions and bool(full_params.raw_positive_prompt)
 
 
-def _detail_prompt_prefill(full_params: GenerationParams) -> dict[str, str]:
+def _detail_prompt_prefill(
+    full_params: GenerationParams, underscores: bool = False
+) -> dict[str, str]:
     """The `positive`/`negative` editor meta for "✏️ Detail Prompt": what was
     typed for this image (see `_detail_prefill_is_raw`), so the profile
     prefixes, the active character and the LoRAs' trigger words aren't
     there to be pruned — `_build_typed_detail_prompt` adds the prefixes and
     trigger words back on submission, like for a typed prompt. With the
     `<ra>`/`<ar:…>` handling of `_relay_prompt_text` applied, so the editor
-    shows the artist that image was drawn with instead of the tag."""
+    shows the artist that image was drawn with instead of the tag, spelled
+    as the checkpoint's profile wants it (`underscores`)."""
     if _detail_prefill_is_raw(full_params):
         artists = full_params.random_artists
         return {
             "positive": _relay_prompt_text(
-                full_params.raw_positive_prompt, full_params.positive_prompt, artists
+                full_params.raw_positive_prompt, full_params.positive_prompt, artists, underscores
             ),
             "negative": _relay_prompt_text(
-                full_params.raw_negative_prompt, full_params.negative_prompt, artists
+                full_params.raw_negative_prompt,
+                full_params.negative_prompt,
+                artists,
+                underscores,
             ),
         }
     return {"positive": full_params.positive_prompt, "negative": full_params.negative_prompt}
@@ -3380,10 +3398,18 @@ def _artist_report(artists: list[str]) -> str:
     """The "🎨 Artist: …" line appended to a generation's "Done" report — empty
     unless a `<ra>` picked somebody. Names only, so the line doubles as the
     answer to "which artist was that?" without the user having to open
-    "🐛 Show Prompt"; the weight the tag asked for is in the prompt itself."""
+    "🐛 Show Prompt"; the weight the tag asked for is in the prompt itself.
+    Spelled with spaces (`haruyama kazunari`) because this line names a person
+    for a human to read — the stored booru spelling, and the one the prompt got,
+    are a profile's business, not this line's."""
     if not artists:
         return ""
-    return "\n🎨 Artist" + ("s" if len(artists) > 1 else "") + ": " + ", ".join(artists)
+    return (
+        "\n🎨 Artist"
+        + ("s" if len(artists) > 1 else "")
+        + ": "
+        + ", ".join(artist_prompt_name(name) for name in artists)
+    )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3936,13 +3962,21 @@ def _resolve_profile_and_prompt(
     )
 
 
-def _snapshot_tag_sources(
+def _artist_underscores(profile: ModelProfile | None) -> bool:
+    """Whether an `<ra>` writes this checkpoint's artists with their booru
+    underscores. Off for a chat with no profile for the checkpoint — spaced
+    names are the default (`artist_refs.artist_prompt_name`)."""
+    return bool(profile.artist_tag_underscores) if profile else False
+
+
+def _snapshot_artist_settings(
     context: ContextTypes.DEFAULT_TYPE,
     storage: Storage,
     chat_id: int,
     full_params: GenerationParams,
-) -> list[TagSource]:
-    """Which dictionary an `<ra>` re-run of a stored snapshot draws from: the
+) -> tuple[list[TagSource], bool]:
+    """Which dictionary an `<ra>` re-run of a stored snapshot draws from, and
+    whether it writes the artist with its booru underscores: both come off the
     checkpoint's profile as this chat currently has it — the same profile
     `_resolve_profile_and_prompt` builds, and the reason a re-roll of a bare
     `<ra>` follows a `/settings` dictionary change the way a fresh prompt
@@ -3953,7 +3987,10 @@ def _snapshot_tag_sources(
         checkpoint,
         storage.get_override(chat_id, checkpoint),
     )
-    return default_tag_sources(profile.tag_dictionary if profile else None)
+    return (
+        default_tag_sources(profile.tag_dictionary if profile else None),
+        _artist_underscores(profile),
+    )
 
 
 def _apply_artist_tags(
@@ -3980,11 +4017,13 @@ def _apply_artist_tags(
         return positive, negative, []
     tags_db: TagDatabase = context.bot_data["tags_db"]
     sources = default_tag_sources(profile.tag_dictionary if profile else None)
+    underscores = _artist_underscores(profile)
     positive_fragment, positive_names = roll_artist_tags(
         artist_tags.positive,
         tags_db,
         sources,
         exclude_names=prompt_artist_names(positive),
+        underscores=underscores,
     )
     negative_fragment, negative_names = roll_artist_tags(
         artist_tags.negative,
@@ -3997,6 +4036,7 @@ def _apply_artist_tags(
         exclude_names=(
             prompt_artist_names(negative) | prompt_artist_names(positive) | set(positive_names)
         ),
+        underscores=underscores,
     )
     return (
         join_nonempty([positive, positive_fragment]),
@@ -4933,7 +4973,7 @@ async def _open_mask_editor(
             meta.update(
                 {
                     "mode": "mask_prompt",
-                    **_detail_prompt_prefill(full_params),
+                    **_detail_prompt_prefill(full_params, _artist_underscores(live_profile)),
                     "readonly": _detail_prompt_readonly_info(live_profile),
                     "tile_controlnet_available": bool(
                         live_profile and live_profile.tile_controlnet
@@ -6489,14 +6529,16 @@ async def reroll_artist_callback(update: Update, context: ContextTypes.DEFAULT_T
     chat_id = snapshot["chat_id"]
     client: ComfyClient = context.bot_data["comfy_client"]
     try:
+        tag_sources, underscores = _snapshot_artist_settings(context, storage, chat_id, full_params)
         positive, negative, artists = reroll_artist_tags(
             full_params.positive_prompt,
             full_params.negative_prompt,
             full_params.random_artists,
             context.bot_data["tags_db"],
-            _snapshot_tag_sources(context, storage, chat_id, full_params),
+            tag_sources,
             raw_positive=full_params.raw_positive_prompt,
             raw_negative=full_params.raw_negative_prompt,
+            underscores=underscores,
         )
     except UnknownReferenceError as exc:
         await query.answer(f"⚠️ {exc}", show_alert=True)
@@ -6588,7 +6630,7 @@ async def _start_snapshot_stream(
     client: ComfyClient = context.bot_data["comfy_client"]
     storage: Storage = context.bot_data["storage"]
     single_params = replace(full_params, batch_size=1)
-    tag_sources = _snapshot_tag_sources(context, storage, chat_id, full_params)
+    tag_sources, underscores = _snapshot_artist_settings(context, storage, chat_id, full_params)
     # A `/rp` snapshot's artists sit in its region prompts, which a re-roll
     # can't reach, so that stream repeats them like any other repeat does.
     rerollable = _can_reroll_artists(single_params)
@@ -6606,6 +6648,7 @@ async def _start_snapshot_stream(
             tag_sources,
             raw_positive=single_params.raw_positive_prompt,
             raw_negative=single_params.raw_negative_prompt,
+            underscores=underscores,
         )
         return replace(
             single_params,
@@ -6917,6 +6960,7 @@ async def _generate_regional(
                     region_artists,
                     context.bot_data["tags_db"],
                     default_tag_sources(profile.tag_dictionary if profile else None),
+                    underscores=_artist_underscores(profile),
                     # The global prompt's own artists are excluded too, not just
                     # the ones rolled so far: a region drawing an artist the
                     # global line already names by hand would put that artist on

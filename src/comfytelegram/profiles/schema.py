@@ -148,6 +148,22 @@ class ModelProfile(BaseModel):
         ),
     )
 
+    artist_tag_underscores: bool = Field(
+        False,
+        description=(
+            "Keep the booru spelling of an artist tag drawn by <ra> — 'haruyama_"
+            "kazunari' instead of the default 'haruyama kazunari'. Underscores are "
+            "off by default because checkpoints are trained on space-separated text "
+            "(the same reason a /tags copy and WD14's output drop them), but a "
+            "checkpoint trained straight off Danbooru/e621 tag strings saw artist "
+            "names with the underscores in them, and this opts into that. It "
+            "changes the spelling of about a third of the artists a bare <ra> can "
+            "draw (names like 'yaegashi_nan' or 'hammer_(sunset_beach)'); "
+            "single-word artists like 'wlop' are unaffected either way, and a "
+            "hyphen is not an underscore."
+        ),
+    )
+
     batch_vram_mb_per_mp: int | None = Field(
         None,
         gt=0,

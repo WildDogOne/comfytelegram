@@ -36,6 +36,7 @@ Files starting with `_` are ignored (reserved for docs/schema files).
   "positive_prompt_prefix": "quality tags prepended before the user's prompt",
   "negative_prompt_prefix": "used as the negative prompt whenever the user doesn't supply one",
   "tag_dictionary": "e621",            // "danbooru", "e621", or omit to search/check both — see below
+  "artist_tag_underscores": false,    // true = a <ra> artist keeps its booru spelling (haruyama_kazunari) instead of spaces — see below
 
   "loras": [
     {
@@ -83,6 +84,23 @@ ones. Leave it unset for a checkpoint that isn't clearly one or the other
 command's caller can still override it per-call with a `danbooru:`/`e621:`
 prefix. See the main README's "Tag search" section for how the databases
 themselves get populated.
+
+### `artist_tag_underscores` — how `<ra>` spells an artist
+
+The tag database stores booru names as booru writes them, and a `<ra>` draws
+one of those names. By default the prompt gets it with the underscores turned
+into spaces (`haruyama_kazunari` → `haruyama kazunari`), because that is the
+text a checkpoint's captions contained — the same rule a `/tags` copy and
+WD14's output follow. Set this to `true` for a checkpoint you know was
+captioned as raw tag strings, which did see the underscored form; it affects
+about a third of the artists a bare `<ra>` can draw (`yaegashi_nan`,
+`hammer_(sunset_beach)` — a hyphen is not an underscore, so
+`tsukudani_(coke-buta)` keeps its hyphen either way), and single-word artists
+like `wlop` are the same either way. Which names are affected moves with the
+tag database, so `/tags <name>` is the place to check one. Only the prompt's
+spelling changes — the artist is still recorded under its stored name, so
+"🎨 New Artist", the no-repeat rule and the PNG metadata work identically with
+the knob on or off.
 
 ### `civitai_base_models` — auto-registering downloaded LoRAs into `loras`
 

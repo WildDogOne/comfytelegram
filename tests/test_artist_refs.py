@@ -12,6 +12,7 @@ from comfytelegram.artist_refs import (
     DEFAULT_MIN_POSTS,
     InvalidArtistTagError,
     NoArtistCandidatesError,
+    artist_prompt_name,
     artist_tag_text,
     bake_artist_tags,
     default_tag_sources,
@@ -29,6 +30,7 @@ from comfytelegram.handlers import (
     _apply_artist_tags,
     _artist_report,
     _can_reroll_artists,
+    _detail_prompt_prefill,
     _expand_detail_prompt_references,
     _resolve_profile_and_prompt,
     generate_message,
@@ -175,7 +177,27 @@ def test_strength_becomes_a_prompt_weight():
     assert artist_tag_text("wlop", 0.8) == "(wlop:0.8)"
     # A name with parentheses of its own would nest inside the paren spelling,
     # so it gets the bracket one.
-    assert artist_tag_text("tsukudani_(coke-buta)", 0.6) == "[tsukudani_(coke-buta):0.6]"
+    assert artist_tag_text("tsukudani_(coke-buta)", 0.6) == "[tsukudani (coke-buta):0.6]"
+
+
+def test_an_artist_loses_its_underscores_unless_the_profile_asks():
+    # The tag database's spelling is what `random_artists` records and what
+    # `tags_db` matches, but the prompt is trained text: spaces.
+    assert artist_tag_text("haruyama_kazunari", None) == "haruyama kazunari"
+    assert artist_tag_text("hammer_(sunset_beach)", 0.6) == "[hammer (sunset beach):0.6]"
+    # `artist_tag_underscores` on a profile opts a tag-trained checkpoint back
+    # into the booru spelling.
+    assert artist_tag_text("haruyama_kazunari", None, underscores=True) == "haruyama_kazunari"
+    assert artist_tag_text("wlop", 0.8, underscores=True) == "(wlop:0.8)"
+    # A spaced name still reads back as the stored one, so the re-roll and the
+    # exclusion logic don't care which spelling the prompt got.
+    assert prompt_artist_names("1girl, haruyama kazunari, [hammer (sunset beach):0.6]") == {
+        "1girl",
+        "haruyama_kazunari",
+        "hammer_(sunset_beach)",
+    }
+    assert artist_prompt_name("manmosu_marimo") == "manmosu marimo"
+    assert artist_prompt_name("manmosu_marimo", underscores=True) == "manmosu_marimo"
 
 
 def test_prompt_artist_names_normalizes_for_comparison():
@@ -203,8 +225,10 @@ def test_a_bare_tag_picks_an_artist_from_the_default_dictionary(tags_db: TagData
 
     fragment, names = roll_artist_tags([tag], tags_db, [TagSource.DANBOORU])
 
-    assert names == [fragment]  # no strength: the tag is the bare name
-    assert fragment in {"wlop", "kurose_makoto", "tsukudani_(coke-buta)"}
+    # No strength: the tag is the bare name — the spaced one the prompt wants,
+    # while `names` keeps what the tag database stores.
+    assert fragment == artist_prompt_name(names[0])
+    assert names[0] in {"wlop", "kurose_makoto", "tsukudani_(coke-buta)"}
 
 
 def test_the_post_count_floor_keeps_one_post_artists_out(tags_db: TagDatabase):
@@ -220,7 +244,7 @@ def test_the_dictionary_slot_narrows_the_draw(tags_db: TagDatabase):
 
     fragment, names = roll_artist_tags([tag], tags_db, [TagSource.DANBOORU])
 
-    assert names[0] in fragment
+    assert artist_prompt_name(names[0]) in fragment
     assert names[0] in {"manmosu_marimo", "fuf"}
 
 
@@ -325,17 +349,48 @@ def test_a_favorite_can_carry_the_tag(storage):
     assert artists.positive[0].sources == (TagSource.E621,)
 
 
-def _context(storage: Storage, tags_db: TagDatabase) -> MagicMock:
+def _context(
+    storage: Storage, tags_db: TagDatabase, profile: ModelProfile | None = None
+) -> MagicMock:
     context = MagicMock()
     context.chat_data = {}
     context.bot_data = {
         "storage": storage,
         "tags_db": tags_db,
-        "profiles": [_profile()],
+        "profiles": [profile or _profile()],
         "comfy_client": MagicMock(),
         "settings": MagicMock(allowed_user_ids=None, progress_drafts=False),
     }
     return context
+
+
+def test_a_profile_can_keep_the_booru_spelling(tags_db, storage):
+    """`artist_tag_underscores` is the opt-out for a checkpoint captioned
+    straight off tag strings. Only the prompt spelling changes — the recorded
+    artist is the stored name either way, so "🎨 New Artist" still finds it."""
+    *_, artists = _resolve_profile_and_prompt(
+        1, "ckpt", "1girl, <ra>", storage, [_profile(artist_tag_underscores=True)]
+    )
+
+    positive, _, names = _apply_artist_tags(
+        artists, _context(storage, tags_db), _profile(artist_tag_underscores=True), "1girl", ""
+    )
+
+    assert names[0] in {"kurose_makoto", "tsukudani_(coke-buta)", "manmosu_marimo", "fuf", "wlop"}
+    assert positive == f"1girl, {names[0]}"
+
+
+def test_a_spaced_artist_is_still_the_recorded_one(tags_db):
+    """The round-trip the re-roll depends on: a prompt written with spaces has
+    to give back the underscored name `random_artists` recorded, or "🎨 New
+    Artist" would leave the old artist in and draw a second one."""
+    positive, _, names = reroll_artist_tags(
+        "1girl, kurose makoto", "lowres", ["kurose_makoto"], tags_db, [TagSource.DANBOORU]
+    )
+
+    assert names[0] != "kurose_makoto"
+    assert "kurose makoto" not in positive
+    assert artist_prompt_name(names[0]) in positive
 
 
 def test_apply_artist_tags_appends_to_both_sides_and_keeps_them_apart(storage, tags_db):
@@ -349,7 +404,7 @@ def test_apply_artist_tags_appends_to_both_sides_and_keeps_them_apart(storage, t
 
     assert len(names) == 2
     assert names[0] != names[1]
-    assert names[0] in positive and names[1] in negative
+    assert artist_prompt_name(names[0]) in positive and artist_prompt_name(names[1]) in negative
     assert ":0.8)" in positive or ":0.8]" in positive
 
 
@@ -379,7 +434,12 @@ def test_apply_artist_tags_is_a_noop_without_a_tag(storage, tags_db):
     assert (positive, negative, names) == ("1girl", "lowres", [])
 
 
-def _message_update(text: str, storage: Storage, tags_db: TagDatabase):
+def _message_update(
+    text: str,
+    storage: Storage,
+    tags_db: TagDatabase,
+    profile: ModelProfile | None = None,
+):
     message = AsyncMock()
     message.text = text
     message.message_thread_id = None
@@ -388,11 +448,16 @@ def _message_update(text: str, storage: Storage, tags_db: TagDatabase):
     update.effective_message = message
     update.effective_chat.id = 1
     update.effective_user.id = 7
-    return message, update, _context(storage, tags_db)
+    return message, update, _context(storage, tags_db, profile)
 
 
-async def _run_generate_message(text: str, storage: Storage, tags_db: TagDatabase):
-    message, update, context = _message_update(text, storage, tags_db)
+async def _run_generate_message(
+    text: str,
+    storage: Storage,
+    tags_db: TagDatabase,
+    profile: ModelProfile | None = None,
+):
+    message, update, context = _message_update(text, storage, tags_db, profile)
     with (
         patch(
             "comfytelegram.handlers._resolve_checkpoint_or_default",
@@ -414,18 +479,35 @@ async def test_generate_message_puts_the_pick_in_the_prompt_and_records_it(stora
 
     prompt = generate.call_args.args[2]
     artist = prompt.rsplit(", ", 1)[-1]
+    recorded = generate.call_args.kwargs["random_artists"]
     # No `tag_dictionary` on the profile, so either dictionary is fair game.
-    assert artist in {
+    assert recorded[0] in {
         "wlop",
         "kurose_makoto",
         "tsukudani_(coke-buta)",
         "manmosu_marimo",
         "fuf",
     }
-    assert generate.call_args.kwargs["random_artists"] == [artist]
+    # Both ends pinned rather than one derived from the other: the record holds
+    # the stored name, the prompt holds the spaced one — an underscore in the
+    # prompt means the conversion came off somewhere on this path.
+    assert recorded == [artist.replace(" ", "_")]
+    assert "_" not in artist
     # The tag itself is gone from what gets sampled, but kept as typed.
     assert "<ra>" not in prompt
     assert generate.call_args.kwargs["raw_positive_prompt"] == "1girl, forest, <ra>"
+
+
+@pytest.mark.asyncio
+async def test_generate_message_writes_a_multiword_artist_with_spaces(storage, tags_db):
+    """The same path with the draw pinned to one multi-word artist — `wlop` and
+    `fuf` are spelled the same either way, so a test that happened to draw one
+    of those would not notice the underscores coming back. 6500 posts leaves
+    `manmosu_marimo` as the only e621 artist that can be drawn at all."""
+    _, generate = await _run_generate_message("1girl, forest, <ra:0.8:e621:6500>", storage, tags_db)
+
+    assert generate.call_args.args[2] == "1girl, forest, (manmosu marimo:0.8)"
+    assert generate.call_args.kwargs["random_artists"] == ["manmosu_marimo"]
 
 
 @pytest.mark.asyncio
@@ -444,9 +526,9 @@ async def test_a_region_line_picks_its_own_artist(storage, tags_db):
     kwargs = generate.call_args.kwargs
     assert len(kwargs["random_artists"]) == 2
     global_artist, region_artist = kwargs["random_artists"]
-    assert global_artist in generate.call_args.args[2]
-    assert region_artist in kwargs["regions"][0].prompt
-    assert region_artist not in kwargs["regions"][1].prompt
+    assert artist_prompt_name(global_artist) in generate.call_args.args[2]
+    assert artist_prompt_name(region_artist) in kwargs["regions"][0].prompt
+    assert artist_prompt_name(region_artist) not in kwargs["regions"][1].prompt
 
 
 @pytest.mark.asyncio
@@ -535,6 +617,8 @@ def test_the_done_report_names_the_artist():
     assert _artist_report([]) == ""
     assert _artist_report(["wlop"]) == "\n🎨 Artist: wlop"
     assert _artist_report(["wlop", "fuf"]) == "\n🎨 Artists: wlop, fuf"
+    # The report names a person, so it reads as one — not as a tag id.
+    assert _artist_report(["kurose_makoto"]) == "\n🎨 Artist: kurose makoto"
 
 
 # --- re-rolling the artist ("🎨 New Artist") ------------------------------------
@@ -571,7 +655,7 @@ def test_reroll_replaces_the_artist_and_keeps_the_rest_of_the_prompt(tags_db):
     assert negative == "lowres"
     assert len(names) == 1 and names[0] != "wlop"
     assert positive.startswith("1girl, forest, ")
-    assert positive.endswith(names[0])
+    assert positive.endswith(artist_prompt_name(names[0]))
 
 
 def test_reroll_never_draws_an_artist_the_previous_run_already_used(tags_db):
@@ -593,7 +677,7 @@ def test_reroll_keeps_each_artist_on_the_side_it_was_on(tags_db):
         "1girl, wlop", "lowres, fuf", ["wlop", "fuf"], tags_db, [TagSource.DANBOORU]
     )
 
-    assert names[0] in positive and names[1] in negative
+    assert artist_prompt_name(names[0]) in positive and artist_prompt_name(names[1]) in negative
     assert "lowres" in negative and "wlop" not in negative
 
 
@@ -619,8 +703,10 @@ def test_reroll_falls_back_to_the_strength_the_artist_was_drawn_at(tags_db):
     )
 
     artist = names[0]
-    # The bracket spelling for a name with parentheses of its own, as always.
-    wrapped = f"[{artist}:0.4]" if "(" in artist else f"({artist}:0.4)"
+    # The bracket spelling for a name with parentheses of its own, as always,
+    # and the spaced spelling the prompt is written with.
+    spaced = artist_prompt_name(artist)
+    wrapped = f"[{spaced}:0.4]" if "(" in spaced else f"({spaced}:0.4)"
     assert wrapped in positive
 
 
@@ -708,6 +794,7 @@ async def _run_reroll(
     *,
     snapshot_id: str = "snap123",
     store: bool = True,
+    profile: ModelProfile | None = None,
 ):
     if store:
         storage.store_generation_snapshot(snapshot_id, 1, serialize_generation_params(params))
@@ -718,7 +805,7 @@ async def _run_reroll(
     update.callback_query = query
     update.effective_chat.id = 1
     update.effective_user.id = 7
-    context = _context(storage, tags_db)
+    context = _context(storage, tags_db, profile)
     with (
         patch("comfytelegram.handlers.repeat", new=MagicMock()) as repeat,
         patch("comfytelegram.handlers._run_reporting_errors", new=AsyncMock(return_value=None)),
@@ -730,13 +817,32 @@ async def _run_reroll(
 
 
 @pytest.mark.asyncio
+async def test_new_artist_keeps_the_profile_spelling(storage, tags_db):
+    """ "🎨 New Artist" reads the spelling off the profile as well as the
+    dictionary, so a checkpoint that wants the booru form keeps getting it —
+    and a snapshot re-roll is a roll like any other in that respect."""
+    _, repeat = await _run_reroll(
+        storage,
+        tags_db,
+        _snapshot_params(raw_positive_prompt="a fox, <ra::danbooru:10000>"),
+        profile=_profile(artist_tag_underscores=True),
+    )
+
+    fresh = repeat.call_args.args[1]
+    # `wlop` is the other danbooru artist above 10000 posts, and it is the pick
+    # this snapshot already made, so the replacement is pinned to one artist.
+    assert fresh.random_artists == ["kurose_makoto"]
+    assert fresh.positive_prompt == "a fox, kurose_makoto"
+
+
+@pytest.mark.asyncio
 async def test_new_artist_repeats_the_snapshot_with_a_different_artist(storage, tags_db):
     _, repeat = await _run_reroll(storage, tags_db, _snapshot_params())
 
     fresh = repeat.call_args.args[1]
     assert fresh.random_artists != ["wlop"] and len(fresh.random_artists) == 1
     artist = fresh.random_artists[0]
-    assert artist in fresh.positive_prompt
+    assert artist_prompt_name(artist) in fresh.positive_prompt
     assert fresh.positive_prompt.startswith("a fox, ")
     # Everything else about the run stays as it was.
     assert fresh.negative_prompt == "lowres"
@@ -833,6 +939,39 @@ async def test_a_snapshot_stream_rolls_a_fresh_artist_for_every_image(storage, t
 
 
 @pytest.mark.asyncio
+async def test_a_snapshot_stream_rolls_with_the_profile_spelling(storage, tags_db):
+    """ "▶️ Stream" on a `<ra>` snapshot hands the profile's spelling to every
+    per-image re-roll — the same knob a fresh prompt and "🎨 New Artist" use, so
+    a stream of one snapshot doesn't switch the artist's spelling mid-run."""
+    from comfytelegram.handlers import _start_snapshot_stream
+
+    seen: list[bool] = []
+
+    def fake_reroll(positive, negative, artists, *_args, **kwargs):
+        seen.append(kwargs["underscores"])
+        return positive, negative, list(artists)
+
+    context = _context(storage, tags_db, _profile(artist_tag_underscores=True))
+    context.bot_data["active_streams"] = {}
+    message = AsyncMock()
+    message.message_thread_id = None
+
+    async def fake_stream(_context, _chat_id, _message, next_images, pose_png=None):
+        for _ in range(2):
+            await next_images(MagicMock(), "Streaming")
+
+    with (
+        patch("comfytelegram.handlers._stream_images", new=AsyncMock(side_effect=fake_stream)),
+        patch("comfytelegram.handlers.reroll_artist_tags", side_effect=fake_reroll),
+        patch("comfytelegram.handlers.repeat", new=AsyncMock()),
+    ):
+        await _start_snapshot_stream(context, 1, message, _snapshot_params())
+        await context.bot_data["active_streams"][1]
+
+    assert seen and all(seen)
+
+
+@pytest.mark.asyncio
 async def test_a_snapshot_stream_reports_a_filter_that_stopped_matching(storage, tags_db):
     """The tag database refreshes on its own, so the post-count floor of a
     snapshot taken earlier can match nothing by the time "▶️ Stream" taps it.
@@ -858,6 +997,34 @@ async def test_a_snapshot_stream_reports_a_filter_that_stopped_matching(storage,
     assert "999999" in message.reply_text.await_args.args[0]
 
 
+def test_the_editor_prefill_follows_the_profile_spelling():
+    """The bake that fills an editor field reads the same knob, so the artist
+    the user edits is spelled the way this checkpoint is prompted with it —
+    which is also the spelling that comes back on submission."""
+    params = _snapshot_params(
+        positive_prompt="a fox, manmosu_marimo", random_artists=["manmosu_marimo"]
+    )
+
+    assert _detail_prompt_prefill(params)["positive"] == "a fox, manmosu marimo"
+    assert _detail_prompt_prefill(params, underscores=True)["positive"] == "a fox, manmosu_marimo"
+
+
+@pytest.mark.asyncio
+async def test_a_region_line_follows_the_profile_spelling(storage, tags_db):
+    """A `/rp` region rolls through its own call to `roll_artist_tags`, so the
+    profile's spelling has to be handed to that one too."""
+    _, generate = await _run_generate_message(
+        "2girls\n[left] red hair, <ra:0.8:e621:6500>\n[right] blue hair",
+        storage,
+        tags_db,
+        _profile(artist_tag_underscores=True),
+    )
+
+    kwargs = generate.call_args.kwargs
+    assert kwargs["random_artists"] == ["manmosu_marimo"]
+    assert "manmosu_marimo" in kwargs["regions"][0].prompt
+
+
 # --- baking the pick back into a prompt (what an editor gets prefilled) ---------
 
 
@@ -879,6 +1046,16 @@ def test_baking_writes_a_parenthesised_name_the_bracket_way():
     assert (
         bake_artist_tags(
             "1girl, <ra>", "1girl, [tsukudani_(coke-buta):0.6]", ["tsukudani_(coke-buta)"]
+        )
+        == "1girl, [tsukudani (coke-buta):0.6]"
+    )
+    # An underscored profile's prompt bakes back the same way it was written.
+    assert (
+        bake_artist_tags(
+            "1girl, <ra>",
+            "1girl, [tsukudani_(coke-buta):0.6]",
+            ["tsukudani_(coke-buta)"],
+            underscores=True,
         )
         == "1girl, [tsukudani_(coke-buta):0.6]"
     )

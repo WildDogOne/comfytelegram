@@ -240,6 +240,14 @@ would be a weight on a token that means nothing. The dictionary defaults to
 what your model's profile says (`tag_dictionary`), or both. `/tags wlop`
 shows an artist's post count if you want to look around first.
 
+The name goes into the prompt with its underscores turned into spaces — the
+tag database stores `haruyama_kazunari`, the prompt gets `haruyama kazunari`,
+because that's the text a checkpoint was trained on (the same reason a `/tags`
+copy gives you spaces). A model profile's `"artist_tag_underscores": true`
+keeps the booru spelling for a checkpoint captioned straight off tag strings.
+Either way the artist is recorded under its stored name, so **🎨 New Artist**
+and the no-repeat rule work the same.
+
 Every `<ra>` picks a different artist and never one the prompt already names;
 `<ra>` in the negative part pushes against an artist instead, never the one the
 positive side got. The pick is made per *generation*, so `/stream` gets a new

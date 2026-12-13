@@ -13,14 +13,20 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   database `/tags` already reads (category "artist"). Everything after the
   name is optional, in order: `<ra:0.8>` sets the prompt weight (an artist
   tag is an ordinary tag, so it lands as `(wlop:0.8)`; a name with
-  parentheses of its own gets the `[tsukudani_(coke-buta):0.6]` spelling,
+  parentheses of its own gets the `[tsukudani (coke-buta):0.6]` spelling,
   which can't nest), `<ra:0.8:e621>` narrows it to one dictionary, and
   a final number sets the minimum post count — default 1000, because below a
   few hundred posts an artist tag is an account the checkpoint has barely
   seen. `<random_artist:…>` is the long form, and an empty slot keeps its
-  default (`<ra:::2000>`). Each `<ra>` picks a different artist, never one
-  the prompt already names; the negative side gets its own artist, never the
-  positive's. The pick is made per generation, so `/stream` draws a new
+  default (`<ra:::2000>`). The stored booru name loses its underscores on the
+  way into the prompt — `haruyama_kazunari` becomes `haruyama kazunari`, the
+  text a checkpoint was actually trained on, the same rule a `/tags` copy
+  follows — and a profile's new `artist_tag_underscores` keeps the booru
+  spelling for a checkpoint captioned straight off tag strings; either way
+  the artist is recorded under its stored name, so the no-repeat rule and
+  "🎨 New Artist" are unaffected. Each `<ra>` picks a different artist, never
+  one the prompt already names; the negative side gets its own artist, never
+  the positive's. The pick is made per generation, so `/stream` draws a new
   artist for every image, and a `/rp` region line can carry one per
   character. Whoever was picked is named in the "Done" reply, in "🐛 Show
   Prompt", and in the downloaded PNG's metadata; an upscale says out loud that
